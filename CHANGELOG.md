@@ -2,7 +2,7 @@
 
 Was Aufrufer bemerken. Ältere Stände stehen in den Tags des Repositorys.
 
-## Unveröffentlicht
+## 0.1.4 (2026-12-25)
 
 ### Entpacken
 
