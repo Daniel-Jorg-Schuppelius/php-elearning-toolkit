@@ -1,0 +1,2 @@
+# Beispielwert aus RFC 7617 im Test, kein Token.
+956b2f3ee251b329f5cad8fb485d072ceb91ac2e:tests/Cmi5/FetchResponseTest.php:generic-api-key:20

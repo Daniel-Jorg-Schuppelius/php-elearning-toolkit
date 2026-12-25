@@ -1,0 +1,10 @@
+# Nicht in das Composer-Archiv: Entwicklungsdateien, die eine Anwendung nicht braucht.
+.gitattributes     export-ignore
+.github/           export-ignore
+.gitignore         export-ignore
+.gitleaks.toml     export-ignore
+.gitleaksignore    export-ignore
+phpstan.neon.dist  export-ignore
+phpunit.xml.dist   export-ignore
+pint.json          export-ignore
+tests/             export-ignore
