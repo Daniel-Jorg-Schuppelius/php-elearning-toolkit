@@ -12,14 +12,16 @@ declare(strict_types=1);
 
 namespace ELearningToolkit\Cmi5;
 
-use CommonToolkit\Helper\Data\{WebLinkHelper, XmlHelper};
-use SimpleXMLElement;
+use CommonToolkit\Helper\Data\WebLinkHelper;
+use DOMElement;
+use ELearningToolkit\Package\{DescriptorXml, PackageReference};
 
 /**
  * Parser für die cmi5-Kursstruktur `cmi5.xml` (cmi5 13.1).
  *
- * Namensraum-agnostisch und ohne Entitätenersetzung geladen. Kennungen von Kurs,
- * Lernzielen, Blöcken und AUs müssen innerhalb der Struktur eindeutig sein.
+ * Namensraum-agnostisch und über {@see DescriptorXml} geladen, also ohne
+ * Dokumenttyp und in begrenzter Größe. Kennungen von Kurs, Lernzielen, Blöcken
+ * und AUs müssen innerhalb der Struktur eindeutig sein.
  *
  * Bewusst nachsichtig bei der Beschreibung: Die Spezifikation verlangt sie, viele
  * Autorenwerkzeuge lassen sie weg. Ohne sie funktioniert nichts anders — ohne
@@ -42,9 +44,9 @@ final class CourseStructure {
 
     /** @throws Cmi5Exception */
     public static function fromXml(string $xml): self {
-        $root = XmlHelper::safeLoadString($xml);
+        $root = DescriptorXml::load($xml);
 
-        if ($root === false) {
+        if ($root === null) {
             throw new Cmi5Exception(Cmi5Exception::UNREADABLE, 'Die Kursstruktur ist kein gültiges XML.');
         }
 
@@ -53,13 +55,13 @@ final class CourseStructure {
         $objectives = [];
         $children = [];
 
-        foreach (self::elements($root) as $element) {
-            switch ($element->getName()) {
+        foreach (DescriptorXml::children($root) as $element) {
+            switch ($element->localName) {
                 case 'course':
                     $course = $element;
                     break;
                 case 'objectives':
-                    foreach (self::elements($element, 'objective') as $objective) {
+                    foreach (DescriptorXml::children($element, 'objective') as $objective) {
                         $id = self::requiredIri($objective, Cmi5Exception::INVALID_COURSE, 'objective');
                         self::claim($ids, $id);
                         $objectives[] = new Objective($id, self::langStrings($objective, 'title'), self::langStrings($objective, 'description'));
@@ -92,10 +94,10 @@ final class CourseStructure {
             throw new Cmi5Exception(Cmi5Exception::INVALID_COURSE, 'Die Kursstruktur enthält keine AU.');
         }
 
-        $known = array_map(static fn (Objective $objective): string => $objective->id, $objectives);
+        $known = array_fill_keys(array_map(static fn (Objective $objective): string => $objective->id, $objectives), true);
         foreach ([...$structure->blocks(), ...$structure->assignableUnits()] as $node) {
             foreach ($node->objectiveIds as $reference) {
-                if (!in_array($reference, $known, true)) {
+                if (!isset($known[$reference])) {
                     throw new Cmi5Exception(Cmi5Exception::UNKNOWN_OBJECTIVE, $reference);
                 }
             }
@@ -150,7 +152,7 @@ final class CourseStructure {
      *
      * @param-out array<string, true> $ids
      */
-    private static function block(SimpleXMLElement $element, array &$ids): Block {
+    private static function block(DOMElement $element, array &$ids): Block {
         $id = self::requiredIri($element, Cmi5Exception::INVALID_BLOCK, 'block');
         self::claim($ids, $id);
         $title = self::langStrings($element, 'title');
@@ -160,10 +162,10 @@ final class CourseStructure {
         }
 
         $children = [];
-        foreach (self::elements($element) as $child) {
-            if ($child->getName() === 'block') {
+        foreach (DescriptorXml::children($element) as $child) {
+            if ($child->localName === 'block') {
                 $children[] = self::block($child, $ids);
-            } elseif ($child->getName() === 'au') {
+            } elseif ($child->localName === 'au') {
                 $children[] = self::unit($child, $ids);
             }
         }
@@ -180,7 +182,7 @@ final class CourseStructure {
      *
      * @param-out array<string, true> $ids
      */
-    private static function unit(SimpleXMLElement $element, array &$ids): AssignableUnit {
+    private static function unit(DOMElement $element, array &$ids): AssignableUnit {
         $id = self::requiredIri($element, Cmi5Exception::INVALID_AU, 'au');
         self::claim($ids, $id);
 
@@ -191,19 +193,23 @@ final class CourseStructure {
             throw new Cmi5Exception(Cmi5Exception::INVALID_AU, $id);
         }
 
-        $moveOnValue = self::attribute($element, 'moveOn');
+        if (!self::isLaunchable($url)) {
+            throw new Cmi5Exception(Cmi5Exception::INVALID_URL, $url);
+        }
+
+        $moveOnValue = DescriptorXml::attribute($element, 'moveOn');
         $moveOn = $moveOnValue === '' ? MoveOn::NotApplicable : MoveOn::tryFrom($moveOnValue);
         if ($moveOn === null) {
             throw new Cmi5Exception(Cmi5Exception::INVALID_MOVE_ON, $moveOnValue);
         }
 
-        $methodValue = self::attribute($element, 'launchMethod');
+        $methodValue = DescriptorXml::attribute($element, 'launchMethod');
         $method = $methodValue === '' ? LaunchMethod::AnyWindow : LaunchMethod::tryFrom($methodValue);
         if ($method === null) {
             throw new Cmi5Exception(Cmi5Exception::INVALID_LAUNCH_METHOD, $methodValue);
         }
 
-        $activityType = self::attribute($element, 'activityType');
+        $activityType = DescriptorXml::attribute($element, 'activityType');
         if ($activityType !== '' && !WebLinkHelper::isAbsoluteIri($activityType)) {
             throw new Cmi5Exception(Cmi5Exception::INVALID_AU, $id);
         }
@@ -214,13 +220,22 @@ final class CourseStructure {
             self::langStrings($element, 'description'),
             $url,
             $moveOn,
-            self::masteryScore(self::attribute($element, 'masteryScore')),
+            self::masteryScore(DescriptorXml::attribute($element, 'masteryScore')),
             $method,
             self::childText($element, 'launchParameters'),
             self::childText($element, 'entitlementKey'),
             $activityType !== '' ? $activityType : null,
             self::objectiveIds($element),
         );
+    }
+
+    /**
+     * Relativ zur Kursstruktur und innerhalb des Pakets, oder voll qualifiziert
+     * (`<schema>://…`, cmi5 13.1.4). Eigene Anwendungsprotokolle sind erlaubt,
+     * Adressen, die im Browser Skript ausführen, nicht.
+     */
+    private static function isLaunchable(string $url): bool {
+        return PackageReference::isExternalUrl($url) || PackageReference::normalize($url) !== null;
     }
 
     /** Skaliert 0 bis 1, höchstens vier Nachkommastellen (cmi5 13.1.4). */
@@ -237,20 +252,19 @@ final class CourseStructure {
     }
 
     /** @return array<string, string> */
-    private static function langStrings(SimpleXMLElement $parent, string $name): array {
+    private static function langStrings(DOMElement $parent, string $name): array {
         $map = [];
 
-        foreach (self::elements($parent, $name) as $container) {
-            foreach (self::elements($container, 'langstring') as $langString) {
-                $text = trim((string) $langString);
+        foreach (DescriptorXml::children($parent, $name) as $container) {
+            foreach (DescriptorXml::children($container, 'langstring') as $langString) {
+                $text = DescriptorXml::text($langString);
                 if ($text === '') {
                     continue;
                 }
 
-                $language = self::attribute($langString, 'lang');
+                $language = DescriptorXml::attribute($langString, 'lang');
                 if ($language === '') {
-                    $xml = $langString->attributes('http://www.w3.org/XML/1998/namespace');
-                    $language = $xml !== null ? trim((string) $xml['lang']) : '';
+                    $language = DescriptorXml::xmlAttribute($langString, 'lang');
                 }
 
                 $map[$language !== '' ? $language : 'und'] = $text;
@@ -261,12 +275,12 @@ final class CourseStructure {
     }
 
     /** @return list<string> */
-    private static function objectiveIds(SimpleXMLElement $parent): array {
+    private static function objectiveIds(DOMElement $parent): array {
         $ids = [];
 
-        foreach (self::elements($parent, 'objectives') as $objectives) {
-            foreach (self::elements($objectives, 'objective') as $reference) {
-                $idref = self::attribute($reference, 'idref');
+        foreach (DescriptorXml::children($parent, 'objectives') as $objectives) {
+            foreach (DescriptorXml::children($objectives, 'objective') as $reference) {
+                $idref = DescriptorXml::attribute($reference, 'idref');
                 if ($idref !== '') {
                     $ids[] = $idref;
                 }
@@ -276,9 +290,9 @@ final class CourseStructure {
         return $ids;
     }
 
-    private static function childText(SimpleXMLElement $parent, string $name): ?string {
-        foreach (self::elements($parent, $name) as $child) {
-            $text = trim((string) $child);
+    private static function childText(DOMElement $parent, string $name): ?string {
+        foreach (DescriptorXml::children($parent, $name) as $child) {
+            $text = DescriptorXml::text($child);
 
             return $text !== '' ? $text : null;
         }
@@ -286,8 +300,8 @@ final class CourseStructure {
         return null;
     }
 
-    private static function requiredIri(SimpleXMLElement $element, string $reason, string $what): string {
-        $id = self::attribute($element, 'id');
+    private static function requiredIri(DOMElement $element, string $reason, string $what): string {
+        $id = DescriptorXml::attribute($element, 'id');
 
         if (!WebLinkHelper::isAbsoluteIri($id)) {
             throw new Cmi5Exception($reason, $what . ($id !== '' ? ' ' . $id : ''));
@@ -307,29 +321,5 @@ final class CourseStructure {
         }
 
         $ids[$id] = true;
-    }
-
-    /**
-     * Kindelemente ohne Rücksicht auf den Namensraum.
-     *
-     * @return list<SimpleXMLElement>
-     */
-    private static function elements(SimpleXMLElement $parent, ?string $name = null): array {
-        $result = $parent->xpath('./*');
-        $elements = [];
-
-        foreach (is_array($result) ? $result : [] as $element) {
-            if ($name === null || $element->getName() === $name) {
-                $elements[] = $element;
-            }
-        }
-
-        return $elements;
-    }
-
-    private static function attribute(SimpleXMLElement $element, string $name): string {
-        $attributes = $element->attributes();
-
-        return $attributes !== null ? trim((string) $attributes[$name]) : '';
     }
 }

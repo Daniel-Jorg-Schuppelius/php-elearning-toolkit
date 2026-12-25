@@ -141,4 +141,33 @@ XML, '<objectives><objective id="https://example.org/ziel/brand"><title><langstr
             @unlink($secret);
         }
     }
+
+    /** Elearning-02: gleiche Falle wie beim SCORM-Manifest. */
+    public function test_a_document_type_is_rejected(): void {
+        $body = '<courseStructure><course id="https://example.org/k"><title><langstring lang="de">' . str_repeat('&a;', 2000) . '</langstring></title></course>'
+            . '<au id="https://example.org/au/1"><title><langstring lang="de">A</langstring></title><url>a.html</url></au></courseStructure>';
+        $xml = '<!DOCTYPE courseStructure [<!ENTITY a "' . str_repeat('a', 200000) . '">]>' . $body;
+
+        $this->assertSame(Cmi5Exception::UNREADABLE, $this->reasonOf($xml));
+        $this->assertSame(Cmi5Exception::UNREADABLE, $this->reasonOf("\xFF\xFE" . mb_convert_encoding('<?xml version="1.0" encoding="UTF-16"?>' . $xml, 'UTF-16LE', 'UTF-8')));
+    }
+
+    /** Elearning-03 */
+    public function test_the_unit_address_is_relative_or_names_a_launchable_scheme(): void {
+        $au = static fn (string $url): string => '<au id="https://example.org/au/1"><title><langstring lang="de">A</langstring></title><url>' . $url . '</url></au>';
+
+        // Eigene Anwendungsprotokolle erlaubt cmi5 ausdrücklich: `<application>://…`.
+        foreach (['a.html', './au/a%20b.html?x=1#y', 'au/../a.html', 'https://content.example.org/a?x=1', 'HTTP://content.example.org', 'meinplayer://content.example.org/a'] as $url) {
+            $this->assertSame($url, CourseStructure::fromXml($this->xml($au($url)))->assignableUnits()[0]->url, $url);
+        }
+
+        $invalid = [
+            'javascript:alert(document.cookie)', 'JavaScript://content.example.org/%0aalert(1)', 'java&#10;script:alert(1)', 'data:text/html,x', 'vbscript://x',
+            'file:///etc/passwd', 'blob:https://lms.example.org/1', 'mailto:a@example.org', 'https:a.html', 'https:///a.html', '//evil.example/a', '\\\\evil.example\\a', '../../x/index.html', '%2e%2e/x.html', '?x=1',
+        ];
+
+        foreach ($invalid as $url) {
+            $this->assertSame(Cmi5Exception::INVALID_URL, $this->reasonOf($this->xml($au($url))), $url);
+        }
+    }
 }

@@ -98,7 +98,12 @@ final class DeepLinkingSettings {
     }
 
     /**
-     * Passen die Inhalte zu dem, was die Plattform angenommen hat?
+     * Passen die Inhalte zu dem, was die Plattform angenommen hat, und sind ihre
+     * Felder brauchbar ({@see ContentItem::invalidField()})?
+     *
+     * `accept_presentation_document_targets` und `accept_media_types` sind keine
+     * Prüfregeln: Das Tool darf alle passenden Darstellungen mitschicken, die
+     * Plattform wählt aus — und einen Medientyp nennt ein Inhalt nicht.
      *
      * @param  list<array<string, mixed>>  $items
      *
@@ -114,6 +119,12 @@ final class DeepLinkingSettings {
 
             if (!is_string($type) || !in_array($type, $this->acceptTypes, true)) {
                 throw new LtiException(LtiException::INVALID_CLAIM, 'content_items[' . $index . '].type');
+            }
+
+            $field = ContentItem::invalidField($item);
+
+            if ($field !== null) {
+                throw new LtiException(LtiException::INVALID_CLAIM, 'content_items[' . $index . '].' . $field);
             }
         }
     }

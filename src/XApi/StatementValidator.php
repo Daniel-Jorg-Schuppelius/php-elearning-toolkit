@@ -37,6 +37,7 @@ final class StatementValidator {
     public const INVALID_LANGUAGE_MAP = 'invalid_language_map';
     public const INVALID_VERSION = 'invalid_version';
     public const INVALID_CONTEXT = 'invalid_context';
+    public const INVALID_INTERACTION = 'invalid_interaction';
 
     private const STATEMENT_PROPERTIES = ['id', 'actor', 'verb', 'object', 'result', 'context', 'timestamp', 'stored', 'authority', 'version', 'attachments'];
     private const SUB_STATEMENT_PROPERTIES = ['objectType', 'actor', 'verb', 'object', 'result', 'context', 'timestamp', 'attachments'];
@@ -44,6 +45,8 @@ final class StatementValidator {
     private const GROUP_PROPERTIES = ['objectType', 'name', 'member', 'mbox', 'mbox_sha1sum', 'openid', 'account'];
     private const IFI_PROPERTIES = ['mbox', 'mbox_sha1sum', 'openid', 'account'];
     private const ACTIVITY_DEFINITION_PROPERTIES = ['name', 'description', 'type', 'moreInfo', 'extensions', 'interactionType', 'correctResponsesPattern', 'choices', 'scale', 'source', 'target', 'steps'];
+    private const INTERACTION_TYPES = ['true-false', 'choice', 'fill-in', 'long-fill-in', 'matching', 'performance', 'sequencing', 'likert', 'numeric', 'other'];
+    private const INTERACTION_COMPONENTS = ['choices', 'scale', 'source', 'target', 'steps'];
     private const CONTEXT_ACTIVITY_KINDS = ['parent', 'grouping', 'category', 'other'];
 
     /**
@@ -69,7 +72,10 @@ final class StatementValidator {
             $this->timestamp($statement['stored'], 'stored', $out);
         }
         if (array_key_exists('authority', $statement)) {
-            $this->actor($statement['authority'], 'authority', $out);
+            $this->authority($statement['authority'], $out);
+        }
+        if ($this->isVoidingWithoutReference($statement)) {
+            $out[] = new Violation(self::INVALID_OBJECT, 'object');
         }
         if (array_key_exists('version', $statement) && (!is_string($statement['version']) || preg_match('/^1\.0(\.\d+)?$/D', $statement['version']) !== 1)) {
             $out[] = new Violation(self::INVALID_VERSION, 'version');
@@ -89,6 +95,42 @@ final class StatementValidator {
         if ($violations !== []) {
             throw StatementException::fromViolation($violations[0]);
         }
+    }
+
+    /**
+     * Wer das Statement verantwortet: ein Agent oder bei OAuth eine anonyme
+     * Gruppe aus genau zwei Agents, Anwendung und Nutzer (xAPI 2.4.9).
+     *
+     * @param  list<Violation>  $out
+     *
+     * @param-out list<Violation> $out
+     */
+    private function authority(mixed $authority, array &$out): void {
+        $this->actor($authority, 'authority', $out);
+
+        if (!is_array($authority) || ($authority['objectType'] ?? null) !== 'Group') {
+            return;
+        }
+
+        $members = $authority['member'] ?? null;
+
+        if (self::ifiCount($authority) > 0 || (is_array($members) && count($members) !== 2)) {
+            $out[] = new Violation(self::INVALID_GROUP, 'authority');
+        }
+    }
+
+    /**
+     * Für ungültig erklären lässt sich nur ein Statement (xAPI 2.3.2). Fehlt das
+     * Objekt ganz, ist das schon gemeldet.
+     *
+     * @param  array<mixed>  $statement
+     */
+    private function isVoidingWithoutReference(array $statement): bool {
+        $verb = $statement['verb'] ?? null;
+        $object = $statement['object'] ?? null;
+
+        return is_array($verb) && ($verb['id'] ?? null) === Verbs::VOIDED
+            && is_array($object) && ($object['objectType'] ?? null) !== 'StatementRef';
     }
 
     /**
@@ -143,7 +185,7 @@ final class StatementValidator {
             return;
         }
 
-        match ($actor['objectType'] ?? 'Agent') {
+        match (self::objectType($actor, 'Agent')) {
             'Agent' => $this->agent($actor, $path, $out),
             'Group' => $this->group($actor, $path, $out),
             default => $out[] = new Violation(self::INVALID_AGENT, self::path($path, 'objectType')),
@@ -197,7 +239,7 @@ final class StatementValidator {
                     $memberPath = self::path($path, 'member') . '[' . $index . ']';
 
                     // Mitglieder sind Agents, nie wieder Gruppen.
-                    if (!self::isObject($member) || ($member['objectType'] ?? 'Agent') !== 'Agent') {
+                    if (!self::isObject($member) || self::objectType($member, 'Agent') !== 'Agent') {
                         $out[] = new Violation(self::INVALID_AGENT, $memberPath);
 
                         continue;
@@ -298,9 +340,10 @@ final class StatementValidator {
             return null;
         }
 
-        $type = $object['objectType'] ?? 'Activity';
+        $type = self::objectType($object, 'Activity');
 
-        switch ($type) {
+        // Ein loser Vergleich hielte `true` für den ersten Fall.
+        switch (is_string($type) ? $type : '') {
             case 'Activity':
                 $this->activity($object, $path, $out);
                 break;
@@ -375,6 +418,99 @@ final class StatementValidator {
         if (array_key_exists('extensions', $definition)) {
             $this->extensions($definition['extensions'], self::path($definitionPath, 'extensions'), $out);
         }
+
+        $this->interaction($definition, $definitionPath, $out);
+    }
+
+    /**
+     * Angaben zu einer Frage (xAPI 2.4.4.1). Ob die Liste zur Frageart passt, bleibt
+     * offen: Die Spezifikation nennt nur, welche unterstützt werden.
+     *
+     * @param  array<mixed>  $definition
+     * @param  list<Violation>  $out
+     *
+     * @param-out list<Violation> $out
+     */
+    private function interaction(array $definition, string $path, array &$out): void {
+        if (array_key_exists('interactionType', $definition)) {
+            if (!in_array($definition['interactionType'], self::INTERACTION_TYPES, true)) {
+                $out[] = new Violation(self::INVALID_INTERACTION, self::path($path, 'interactionType'));
+            }
+        } elseif (array_intersect(array_keys($definition), ['correctResponsesPattern', ...self::INTERACTION_COMPONENTS]) !== []) {
+            $out[] = new Violation(self::MISSING_PROPERTY, self::path($path, 'interactionType'));
+        }
+
+        if (array_key_exists('correctResponsesPattern', $definition)) {
+            $patternPath = self::path($path, 'correctResponsesPattern');
+
+            foreach ($this->listOf($definition['correctResponsesPattern'], $patternPath, $out) as $index => $pattern) {
+                if (!is_string($pattern)) {
+                    $out[] = new Violation(self::INVALID_TYPE, $patternPath . '[' . $index . ']');
+                }
+            }
+        }
+
+        foreach (self::INTERACTION_COMPONENTS as $name) {
+            if (array_key_exists($name, $definition)) {
+                $this->interactionComponents($definition[$name], self::path($path, $name), $out);
+            }
+        }
+    }
+
+    /**
+     * Liste von `{id, description}`; die IDs sind innerhalb der Liste eindeutig.
+     *
+     * @param  list<Violation>  $out
+     *
+     * @param-out list<Violation> $out
+     */
+    private function interactionComponents(mixed $components, string $path, array &$out): void {
+        $ids = [];
+
+        foreach ($this->listOf($components, $path, $out) as $index => $component) {
+            $componentPath = $path . '[' . $index . ']';
+
+            if (!self::isObject($component)) {
+                $out[] = new Violation(self::INVALID_TYPE, $componentPath);
+
+                continue;
+            }
+
+            $this->allowOnly($component, ['id', 'description'], $componentPath, $out);
+
+            if (!array_key_exists('id', $component)) {
+                $out[] = new Violation(self::MISSING_PROPERTY, self::path($componentPath, 'id'));
+            } elseif (!is_string($component['id'])) {
+                $out[] = new Violation(self::INVALID_TYPE, self::path($componentPath, 'id'));
+            } elseif (isset($ids[$component['id']])) {
+                $out[] = new Violation(self::INVALID_INTERACTION, self::path($componentPath, 'id'));
+            } else {
+                $ids[$component['id']] = true;
+            }
+
+            if (array_key_exists('description', $component)) {
+                $this->languageMap($component['description'], self::path($componentPath, 'description'), $out);
+            }
+        }
+    }
+
+    /**
+     * Die Einträge einer JSON-Liste; ist der Wert keine, ein Verstoß und nichts.
+     *
+     * @param  list<Violation>  $out
+     *
+     * @param-out list<Violation> $out
+     *
+     * @return list<mixed>
+     */
+    private function listOf(mixed $value, string $path, array &$out): array {
+        if (is_array($value) && array_is_list($value)) {
+            return $value;
+        }
+
+        $out[] = new Violation(self::INVALID_TYPE, $path);
+
+        return [];
     }
 
     /**
@@ -545,7 +681,7 @@ final class StatementValidator {
             foreach ($list as $index => $activity) {
                 $activityPath = self::path($path, $kind) . (count($list) > 1 || is_array($value) && array_is_list($value) ? '[' . $index . ']' : '');
 
-                if (!self::isObject($activity) || ($activity['objectType'] ?? 'Activity') !== 'Activity') {
+                if (!self::isObject($activity) || self::objectType($activity, 'Activity') !== 'Activity') {
                     $out[] = new Violation(self::INVALID_OBJECT, $activityPath);
 
                     continue;
@@ -599,10 +735,11 @@ final class StatementValidator {
             if (array_key_exists('length', $attachment) && (!is_int($attachment['length']) || $attachment['length'] < 0)) {
                 $out[] = new Violation(self::INVALID_TYPE, self::path($attachmentPath, 'length'));
             }
-            foreach (['contentType', 'sha2'] as $string) {
-                if (array_key_exists($string, $attachment) && !is_string($attachment[$string])) {
-                    $out[] = new Violation(self::INVALID_TYPE, self::path($attachmentPath, $string));
-                }
+            if (array_key_exists('contentType', $attachment) && (!is_string($attachment['contentType']) || !self::isMediaType($attachment['contentType']))) {
+                $out[] = new Violation(self::INVALID_TYPE, self::path($attachmentPath, 'contentType'));
+            }
+            if (array_key_exists('sha2', $attachment) && (!is_string($attachment['sha2']) || trim($attachment['sha2']) === '')) {
+                $out[] = new Violation(self::INVALID_TYPE, self::path($attachmentPath, 'sha2'));
             }
         }
     }
@@ -720,6 +857,21 @@ final class StatementValidator {
         return is_array($value) && ($value === [] || !array_is_list($value));
     }
 
+    /**
+     * `objectType` oder die Vorgabe, wenn er fehlt. Ein ausdrückliches `null` ist
+     * nicht dasselbe wie fehlend; xAPI verbietet es.
+     *
+     * @param  array<mixed>  $object
+     */
+    private static function objectType(array $object, string $default): mixed {
+        return array_key_exists('objectType', $object) ? $object['objectType'] : $default;
+    }
+
+    /** Medientyp `typ/untertyp`, wahlweise mit Parametern (RFC 2046, RFC 6838). */
+    private static function isMediaType(string $value): bool {
+        return preg_match('~^[a-z0-9][a-z0-9!#$&^_.+\-]*/[a-z0-9][a-z0-9!#$&^_.+\-]*[ \t]*(;[^\x00-\x1F\x7F]*)?$~iD', $value) === 1;
+    }
+
     /** ISO-8601-Dauer, Sekunden mit Bruchteil — so senden es Autorenwerkzeuge. */
     public static function isDuration(string $value): bool {
         return preg_match('/^P(?!$)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$/D', $value) === 1;
@@ -729,10 +881,10 @@ final class StatementValidator {
      * ISO-8601-Zeitpunkt mit Datum und Uhrzeit.
      *
      * `-00:00` ist ausdrücklich verboten: Es bedeutet „Zeitzone unbekannt" und
-     * macht den Zeitpunkt mehrdeutig.
+     * macht den Zeitpunkt mehrdeutig. Die Abweichung reicht bis `23:59` (RFC 3339).
      */
     public static function isTimestamp(string $value): bool {
-        if (preg_match('/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)?$/D', $value, $m) !== 1) {
+        if (preg_match('/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)?$/D', $value, $m) !== 1) {
             return false;
         }
 

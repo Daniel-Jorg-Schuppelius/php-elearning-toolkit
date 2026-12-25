@@ -58,4 +58,19 @@ final class LaunchUrlTest extends TestCase {
             $this->assertSame('registration', $e->detail);
         }
     }
+
+    /** Elearning-03 */
+    public function test_a_script_or_document_scheme_is_rejected(): void {
+        foreach (['javascript:alert(1)', 'javascript://x/%0aalert(1)', "java\tscript:alert(1)", ' javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd', 'https:start.html'] as $url) {
+            try {
+                $this->build($url);
+                $this->fail('Unzulässige Adresse angenommen: ' . $url);
+            } catch (Cmi5Exception $e) {
+                $this->assertSame(Cmi5Exception::INVALID_URL, $e->reason, $url);
+            }
+        }
+
+        $this->assertStringStartsWith('meinplayer://content/a?endpoint=', $this->build('meinplayer://content/a'));
+        $this->assertStringStartsWith('/kurse/1/start.html?endpoint=', $this->build('/kurse/1/start.html'), 'Eine Adresse am eigenen Host bleibt möglich.');
+    }
 }

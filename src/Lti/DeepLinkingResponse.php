@@ -22,6 +22,9 @@ use Jose\Component\Core\JWK;
  * Formularfeld {@see self::FORM_PARAMETER} an die Rücksprungadresse. Die
  * Plattform prüft Aussteller (`client_id`), Empfänger (eigener Issuer), Nonce,
  * das zurückgegebene `data` und ob die Inhalte angenommen werden.
+ *
+ * HTML-Inhalte (`html`, `embed.html`) bereinigt die Plattform selbst, bevor sie
+ * sie ausgibt (Deep Linking 2.0, 3.1 und 3.4); hier sind sie nur als Text geprüft.
  */
 final class DeepLinkingResponse {
     public const FORM_PARAMETER = 'JWT';
@@ -93,7 +96,8 @@ final class DeepLinkingResponse {
         ?JwtVerifier $verifier = null,
         int $nonceLifetimeSeconds = 3600,
     ): array {
-        $claims = ($verifier ?? new JwtVerifier)->verify($jwt, $tool->keySet, $now);
+        $verifier ??= new JwtVerifier;
+        $claims = $verifier->verify($jwt, $tool->keySet, $now);
 
         if (($claims['iss'] ?? null) !== $tool->clientId) {
             throw new LtiException(LtiException::ISSUER_MISMATCH);
@@ -130,7 +134,7 @@ final class DeepLinkingResponse {
         if (!is_string($nonce) || $nonce === '') {
             throw new LtiException(LtiException::MISSING_CLAIM, 'nonce');
         }
-        if (!$nonces->consume($nonce, $now->modify('+' . $nonceLifetimeSeconds . ' seconds'))) {
+        if (!$nonces->consume($nonce, $verifier->nonceExpiry($claims, $now, $nonceLifetimeSeconds))) {
             throw new LtiException(LtiException::NONCE_REUSED);
         }
 

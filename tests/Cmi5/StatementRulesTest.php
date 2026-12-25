@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace Tests\Cmi5;
 
-use ELearningToolkit\Cmi5\{LaunchMode, StatementRules};
+use ELearningToolkit\Cmi5\{Cmi5, LaunchMode, MoveOn, Session, StatementRules};
 use ELearningToolkit\XApi\{Statement, Verbs, Violation};
 use PHPUnit\Framework\TestCase;
 
@@ -20,7 +20,7 @@ final class StatementRulesTest extends TestCase {
     use SessionFixture;
 
     /** @return list<string> */
-    private function problems(Statement $statement, ?\ELearningToolkit\Cmi5\Session $session = null): array {
+    private function problems(Statement $statement, ?Session $session = null): array {
         return array_map(static fn (Violation $v): string => $v->reason . '@' . $v->path, StatementRules::check($statement, $session ?? $this->session()));
     }
 
@@ -98,7 +98,7 @@ final class StatementRulesTest extends TestCase {
     }
 
     public function test_the_context_template_must_match_the_launch(): void {
-        $other = new \ELearningToolkit\Cmi5\Session('ec531277-b57b-4c15-8d91-d292c5b2b8f7', 'https://lms.example.org/activities/anders', 'andere-sitzung', 'https://example.org/au/anders', LaunchMode::Normal, \ELearningToolkit\Cmi5\MoveOn::Completed);
+        $other = new Session('ec531277-b57b-4c15-8d91-d292c5b2b8f7', 'https://lms.example.org/activities/anders', 'andere-sitzung', 'https://example.org/au/anders', LaunchMode::Normal, MoveOn::Completed);
 
         $problems = $this->problems($this->auStatement(Verbs::INITIALIZED), $other);
 
@@ -114,5 +114,51 @@ final class StatementRulesTest extends TestCase {
 
         $this->assertFalse($session->isSatisfied(), 'Abgeschlossen ist nicht bestanden.');
         $this->assertTrue($session->with(waived: true)->isSatisfied(), 'Ein Erlass zählt wie erfüllt.');
+    }
+
+    /** Elearning-14: cmi5 9.2 — der Actor kommt vom LMS und gilt für die ganze Sitzung. */
+    public function test_the_actor_belongs_to_the_session(): void {
+        $session = static fn (?string $homePage, ?string $name): Session => new Session(
+            self::REGISTRATION, self::ACTIVITY_ID, self::SESSION_ID, self::PUBLISHER_ID, LaunchMode::Normal, MoveOn::Completed,
+            actorHomePage: $homePage, actorName: $name,
+        );
+        $statement = $this->auStatement(Verbs::INITIALIZED);
+
+        $this->assertSame([], $this->problems($statement, $session('https://lms.example.org', 'u-17')));
+        $this->assertSame([], $this->problems($statement, $session(null, null)), 'Ohne Angabe prüft weiterhin der Aufrufer.');
+        $this->assertSame(['actor_mismatch@actor.account'], $this->problems($statement, $session('https://lms.example.org', 'u-18')));
+        $this->assertSame(['actor_mismatch@actor.account'], $this->problems($statement, $session('https://anderes-lms.example.org', 'u-17')));
+
+        // Die Angabe übersteht den Zustandswechsel und den Weg über die Kursstruktur.
+        $started = StatementRules::apply($statement, Session::forUnit($this->unit(), self::REGISTRATION, self::ACTIVITY_ID, self::SESSION_ID, actorHomePage: 'https://lms.example.org', actorName: 'u-18'));
+        $this->assertTrue($started->initialized);
+        $this->assertContains('actor_mismatch@actor.account', $this->problems($this->auStatement('http://adlnet.gov/expapi/verbs/answered', [], false), $started));
+    }
+
+    /** Elearning-14: cmi5 9.6.3.2 */
+    public function test_the_mastery_score_extension_can_be_required(): void {
+        $started = $this->session()->with(initialized: true);
+        $statement = fn (string $verb, ?float $declared): Statement => $this->auStatement(
+            $verb,
+            ['success' => $verb === Verbs::PASSED, 'duration' => 'PT1M'],
+            true,
+            true,
+            $declared !== null ? [Cmi5::EXTENSION_MASTERY_SCORE => $declared] : [],
+        );
+        $strict = static fn (Statement $s, Session $session): array => array_map(
+            static fn (Violation $v): string => $v->reason . '@' . $v->path,
+            StatementRules::check($s, $session, requireMasteryScore: true),
+        );
+
+        foreach ([Verbs::PASSED, Verbs::FAILED] as $verb) {
+            $this->assertSame(['mastery_score_required@context.extensions'], $strict($statement($verb, null), $started));
+            $this->assertSame([], $strict($statement($verb, 0.8), $started));
+            $this->assertSame(['mastery_score_mismatch@context.extensions'], $strict($statement($verb, 0.7), $started));
+            $this->assertSame([], $this->problems($statement($verb, null), $started), 'Vorgabe bleibt nachsichtig.');
+        }
+
+        $this->assertSame([], $strict($this->auStatement(Verbs::COMPLETED, ['completion' => true, 'duration' => 'PT1M'], true, true), $started));
+        $without = Session::forUnit($this->unit(masteryScore: null), self::REGISTRATION, self::ACTIVITY_ID, self::SESSION_ID)->with(initialized: true);
+        $this->assertSame([], $strict($statement(Verbs::PASSED, null), $without));
     }
 }

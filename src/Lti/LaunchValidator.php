@@ -21,16 +21,22 @@ use DateTimeImmutable;
  * Reihenfolge ist Absicht: Erst Echtheit, Aussteller und Empfänger, dann der
  * Inhalt — und die Nonce wird **zuletzt** verbraucht. Sonst könnte jemand mit
  * gefälschten Token die Nonces echter Starts verbrennen.
+ *
+ * Der Nonce-Speicher verhindert das zweite Einspielen, nicht das Unterschieben
+ * eines fremden Tokens. Dafür bindet der Aufrufer den Start an die
+ * Browser-Sitzung: `state` prüft er selbst (einmal einlösbar), die beim
+ * Login-Anstoß vergebene Nonce übergibt er als `$expectedNonce`.
  */
 final class LaunchValidator {
     public function __construct(
         private readonly NonceStore $nonces,
         private readonly JwtVerifier $verifier = new JwtVerifier,
+        /** Mindestdauer der Sperre; gilt das Token länger, zählt dessen Laufzeit. */
         private readonly int $nonceLifetimeSeconds = 3600,
     ) {}
 
     /**
-     * @param  string|null  $expectedNonce  die an die Browser-Sitzung gebundene Nonce
+     * @param  string|null  $expectedNonce  die an die Browser-Sitzung gebundene Nonce; ohne sie bleibt der Start ungebunden
      * @param  string|null  $expectedTargetLinkUri  `target_link_uri` aus dem Login-Start
      *
      * @throws LtiException
@@ -118,7 +124,7 @@ final class LaunchValidator {
         }
 
         // Zuletzt: Erst ein in allem gültiger Start verbraucht seine Nonce.
-        if (!$this->nonces->consume($nonce, $now->modify('+' . $this->nonceLifetimeSeconds . ' seconds'))) {
+        if (!$this->nonces->consume($nonce, $this->verifier->nonceExpiry($claims, $now, $this->nonceLifetimeSeconds))) {
             throw new LtiException(LtiException::NONCE_REUSED);
         }
 

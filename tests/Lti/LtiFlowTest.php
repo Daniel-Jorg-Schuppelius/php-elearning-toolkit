@@ -227,4 +227,115 @@ final class LtiFlowTest extends TestCase {
         $wrongKey = JwtSigner::sign(['iss' => self::CLIENT, 'aud' => self::PLATFORM, 'iat' => $iat, 'exp' => $iat + 300], self::platformKey());
         $this->assertSame(LtiException::UNKNOWN_KEY, $this->reasonOf(fn () => DeepLinkingResponse::validate($wrongKey, $this->toolAsSeenByPlatform(), self::PLATFORM, self::DEPLOYMENT, $settings, new InMemoryNonceStore, $this->now())));
     }
+
+    /** Speicher, der wie im Betrieb abgelaufene Einträge räumt. */
+    private function pruningStore(): PruningNonceStore {
+        return new PruningNonceStore($this->now());
+    }
+
+    /** Elearning-04: Ein Token darf seine Nonce nicht überleben. */
+    public function test_a_nonce_stays_used_as_long_as_the_token_is_accepted(): void {
+        $iat = $this->now()->getTimestamp();
+        $token = JwtSigner::sign([
+            'iss' => self::PLATFORM, 'aud' => self::CLIENT, 'iat' => $iat, 'exp' => $iat + 7200, 'nonce' => 'n', 'sub' => 'p',
+            Claims::MESSAGE_TYPE => 'LtiResourceLinkRequest', Claims::VERSION => '1.3.0', Claims::DEPLOYMENT_ID => self::DEPLOYMENT,
+            Claims::TARGET_LINK_URI => self::TARGET, Claims::RESOURCE_LINK => ['id' => 'link-1'], Claims::ROLES => [],
+        ], self::platformKey());
+        $store = $this->pruningStore();
+        $validator = new LaunchValidator($store);
+        $validator->validate($token, $this->platformAsSeenByTool(), $this->now());
+
+        foreach ([0 => LtiException::NONCE_REUSED, 3700 => LtiException::NONCE_REUSED, 7260 => LtiException::NONCE_REUSED, 7261 => LtiException::EXPIRED] as $seconds => $reason) {
+            $later = $this->now()->modify('+' . $seconds . ' seconds');
+            $store->now = $later;
+
+            $this->assertSame($reason, $this->reasonOf(fn () => $validator->validate($token, $this->platformAsSeenByTool(), $later)), $seconds . ' s');
+        }
+    }
+
+    public function test_a_short_token_still_blocks_its_nonce_for_the_configured_time(): void {
+        $settings = new DeepLinkingSettings('https://plattform.example.org/deep-links/return', ['link'], ['iframe']);
+        $response = DeepLinkingResponse::build($this->platformAsSeenByTool(), self::DEPLOYMENT, $settings, [], self::toolKey(), 'antwort', $this->now());
+        $long = DeepLinkingResponse::build($this->platformAsSeenByTool(), self::DEPLOYMENT, $settings, [], self::toolKey(), 'antwort-lang', $this->now(), ttlSeconds: 7200);
+        $store = $this->pruningStore();
+
+        foreach ([$response, $long] as $answer) {
+            DeepLinkingResponse::validate($answer['jwt'], $this->toolAsSeenByPlatform(), self::PLATFORM, self::DEPLOYMENT, $settings, $store, $this->now());
+        }
+
+        $start = $this->now()->getTimestamp();
+        $this->assertSame(['antwort' => $start + 3600, 'antwort-lang' => $start + 7200 + 60 + 1], $store->used);
+    }
+
+    /** @param array<string, mixed> $item */
+    private function deepLinkingResult(array $item): string {
+        $settings = new DeepLinkingSettings('https://plattform.example.org/deep-links/return', ['link', 'ltiResourceLink', 'file', 'html', 'image', 'https://tool.example.org/eigene-art'], ['iframe']);
+        $iat = $this->now()->getTimestamp();
+        $jwt = JwtSigner::sign([
+            'iss' => self::CLIENT, 'aud' => self::PLATFORM, 'iat' => $iat, 'exp' => $iat + 300, 'nonce' => 'n',
+            Claims::MESSAGE_TYPE => 'LtiDeepLinkingResponse', Claims::VERSION => '1.3.0', Claims::DEPLOYMENT_ID => self::DEPLOYMENT,
+            Claims::DL_CONTENT_ITEMS => [$item],
+        ], self::toolKey());
+
+        try {
+            DeepLinkingResponse::validate($jwt, $this->toolAsSeenByPlatform(), self::PLATFORM, self::DEPLOYMENT, $settings, new InMemoryNonceStore, $this->now());
+        } catch (LtiException $e) {
+            $this->assertSame(LtiException::INVALID_CLAIM, $e->reason);
+
+            return $e->detail;
+        }
+
+        return 'gültig';
+    }
+
+    /** Elearning-09: Pflichtfelder und Typen nach Deep Linking 2.0, Abschnitt 3. */
+    public function test_content_items_are_checked_field_by_field(): void {
+        $url = 'https://tool.example.org/a';
+        $invalid = [
+            ['url', ['type' => 'link']],
+            ['url', ['type' => 'link', 'url' => 'javascript:alert(document.cookie)']],
+            ['url', ['type' => 'link', 'url' => 'data:text/html,x']],
+            ['url', ['type' => 'link', 'url' => '/relativ']],
+            ['url', ['type' => 'link', 'url' => "https://tool.example.org/a\nb"]],
+            ['url', ['type' => 'link', 'url' => [$url]]],
+            ['url', ['type' => 'file']],
+            ['url', ['type' => 'image', 'url' => 'ftp://tool.example.org/a.png']],
+            ['url', ['type' => 'ltiResourceLink', 'url' => 'javascript:alert(1)']],
+            ['html', ['type' => 'html']],
+            ['html', ['type' => 'html', 'html' => ['x']]],
+            ['title', ['type' => 'link', 'url' => $url, 'title' => ['x' => 1]]],
+            ['text', ['type' => 'ltiResourceLink', 'text' => 5]],
+            ['icon', ['type' => 'link', 'url' => $url, 'icon' => $url]],
+            ['icon.url', ['type' => 'link', 'url' => $url, 'icon' => ['width' => 1]]],
+            ['thumbnail.url', ['type' => 'file', 'url' => $url, 'thumbnail' => ['url' => 'javascript:1']]],
+            ['thumbnail.width', ['type' => 'file', 'url' => $url, 'thumbnail' => ['url' => $url, 'width' => '90']]],
+            ['iframe.src', ['type' => 'link', 'url' => $url, 'iframe' => ['width' => 5]]],
+            ['iframe.src', ['type' => 'link', 'url' => $url, 'iframe' => ['src' => 'javascript:alert(1)']]],
+            ['embed.html', ['type' => 'link', 'url' => $url, 'embed' => ['html' => 5]]],
+            ['window.targetName', ['type' => 'link', 'url' => $url, 'window' => ['targetName' => ['x']]]],
+            ['width', ['type' => 'image', 'url' => $url, 'width' => 'breit']],
+            ['custom', ['type' => 'ltiResourceLink', 'custom' => 'x']],
+            ['custom', ['type' => 'ltiResourceLink', 'custom' => ['a' => null]]],
+            ['custom', ['type' => 'ltiResourceLink', 'custom' => ['a' => ['b']]]],
+        ];
+
+        foreach ($invalid as [$field, $item]) {
+            $this->assertSame('content_items[0].' . $field, $this->deepLinkingResult($item), (string) json_encode($item));
+        }
+
+        $valid = [
+            ['type' => 'link', 'url' => $url, 'title' => 'T', 'text' => null, 'icon' => ['url' => $url, 'width' => 1, 'height' => 1], 'embed' => ['html' => '<b>x</b>'], 'window' => ['targetName' => 'x', 'width' => 5], 'iframe' => ['src' => $url, 'height' => 5]],
+            ['type' => 'ltiResourceLink'],
+            ['type' => 'ltiResourceLink', 'url' => null, 'iframe' => ['width' => 5], 'custom' => ['kurs' => '42', 'leer' => '', 'zahl' => 5], 'lineItem' => ['scoreMaximum' => 10]],
+            ['type' => 'file', 'url' => 'http://tool.example.org/a.pdf', 'expiresAt' => '2026-12-25T10:00:00Z'],
+            ['type' => 'html', 'html' => '<p>x</p>'],
+            ['type' => 'image', 'url' => $url, 'width' => 5, 'height' => 5],
+            // Eigene Arten kennt nur, wer sie vereinbart hat.
+            ['type' => 'https://tool.example.org/eigene-art', 'url' => 5],
+        ];
+
+        foreach ($valid as $item) {
+            $this->assertSame('gültig', $this->deepLinkingResult($item), (string) json_encode($item));
+        }
+    }
 }

@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace ELearningToolkit\Cmi5;
 
+use ELearningToolkit\Package\PackageReference;
 use JsonException;
 
 /**
@@ -22,6 +23,10 @@ use JsonException;
  * Adresse selbst schon einen der reservierten Namen, ist die AU fehlerhaft
  * gebaut — die Spezifikation verbietet die Kollision, also wird abgelehnt statt
  * überschrieben.
+ *
+ * Voll qualifizierte Adressen brauchen die Form `<schema>://…`. Schemata, die im
+ * Browser Skript ausführen oder lokale Inhalte öffnen (`javascript:`, `data:`,
+ * `file:`), werden abgelehnt: Die Adresse stammt aus einem fremden Paket.
  */
 final class LaunchUrl {
     /**
@@ -30,6 +35,10 @@ final class LaunchUrl {
      * @throws Cmi5Exception
      */
     public static function build(string $auUrl, string $endpoint, string $fetchUrl, array $actor, string $registration, string $activityId): string {
+        if ((PackageReference::hasScheme($auUrl) && !PackageReference::isExternalUrl($auUrl)) || preg_match('/^\s|[\x00-\x1F\x7F]/', $auUrl) === 1) {
+            throw new Cmi5Exception(Cmi5Exception::INVALID_URL, $auUrl);
+        }
+
         $fragment = '';
         $hash = strpos($auUrl, '#');
         if ($hash !== false) {

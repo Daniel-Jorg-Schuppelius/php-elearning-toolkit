@@ -14,7 +14,10 @@ namespace Tests\Lti;
 
 use DateTimeImmutable;
 use ELearningToolkit\Lti\{JwtSigner, JwtVerifier, Keys, LtiException, Roles};
-use Jose\Component\Core\JWK;
+use Jose\Component\Core\{AlgorithmManager, JWK};
+use Jose\Component\Signature\Algorithm\RS256;
+use Jose\Component\Signature\JWSBuilder;
+use Jose\Component\Signature\Serializer\CompactSerializer;
 use PHPUnit\Framework\TestCase;
 
 final class JwtTest extends TestCase {
@@ -96,6 +99,25 @@ final class JwtTest extends TestCase {
         }
     }
 
+    public function test_a_token_with_critical_extensions_is_rejected(): void {
+        $keys = Keys::keySet(Keys::publicKeySet([self::key()]));
+        $sign = static fn (array $extra): string => (new CompactSerializer)->serialize(
+            (new JWSBuilder(new AlgorithmManager([new RS256])))
+                ->create()
+                ->withPayload((string) json_encode($extra['claims']))
+                ->addSignature(self::key(), ['alg' => 'RS256', 'kid' => 'schluessel-2026-09'] + $extra['header'])
+                ->build(),
+            0,
+        );
+
+        // Gegenprobe: dasselbe Token ohne die Markierung gilt.
+        $plain = $sign(['claims' => $this->claims(), 'header' => ['x' => 1]]);
+        $this->assertSame('client-1', (new JwtVerifier)->verify($plain, $keys, $this->now())['aud']);
+
+        $critical = $sign(['claims' => $this->claims(), 'header' => ['x' => 1, 'crit' => ['x']]]);
+        $this->assertSame(LtiException::MALFORMED_TOKEN, $this->reasonOf(fn () => (new JwtVerifier)->verify($critical, $keys, $this->now())));
+    }
+
     public function test_lifetime_is_checked_with_leeway(): void {
         $keys = Keys::keySet(Keys::publicKeySet([self::key()]));
         $verifier = new JwtVerifier(leewaySeconds: 60);
@@ -106,6 +128,48 @@ final class JwtTest extends TestCase {
         // Innerhalb der Toleranz: 30 Sekunden abgelaufen gilt noch.
         $verifier->verify(JwtSigner::sign($this->claims(-330, 300), self::key()), $keys, $this->now());
         $this->addToAssertionCount(1);
+    }
+
+    /** Elearning-07: Der Aufrufer fängt nur LtiException; alles andere wäre ein Serverfehler. */
+    public function test_an_empty_payload_is_malformed(): void {
+        $keys = Keys::keySet(Keys::publicKeySet([self::key()]));
+        [$header, , $signature] = explode('.', JwtSigner::sign($this->claims(), self::key()));
+
+        foreach ([$header . '..' . $signature, $header . '..x', $header . '..'] as $token) {
+            $this->assertSame(LtiException::MALFORMED_TOKEN, $this->reasonOf(fn () => (new JwtVerifier)->verify($token, $keys, $this->now())), $token);
+        }
+    }
+
+    /** Elearning-04 */
+    public function test_the_lifetime_of_a_token_is_limited(): void {
+        $keys = Keys::keySet(Keys::publicKeySet([self::key()]));
+        $token = fn (int $iatOffset, int $ttl): string => JwtSigner::sign($this->claims($iatOffset, $ttl), self::key());
+
+        $this->assertSame(LtiException::INVALID_CLAIM, $this->reasonOf(fn () => (new JwtVerifier)->verify($token(0, 315360000), $keys, $this->now())), 'Zehn Jahre gültig.');
+        $this->assertSame(LtiException::INVALID_CLAIM, $this->reasonOf(fn () => (new JwtVerifier)->verify($token(-315360000, 315360300), $keys, $this->now())), 'Vor zehn Jahren ausgestellt.');
+        $this->assertSame(LtiException::INVALID_CLAIM, $this->reasonOf(fn () => (new JwtVerifier(maxLifetimeSeconds: 600))->verify($token(0, 601), $keys, $this->now())));
+
+        (new JwtVerifier)->verify($token(0, 86400), $keys, $this->now());
+        (new JwtVerifier(maxLifetimeSeconds: null))->verify($token(0, 315360000), $keys, $this->now());
+        $this->addToAssertionCount(2);
+    }
+
+    /** Elearning-08: RFC 7519, 4.1.5. NumericDate darf Nachkommastellen haben. */
+    public function test_a_token_is_not_accepted_before_its_time(): void {
+        $keys = Keys::keySet(Keys::publicKeySet([self::key()]));
+        $now = $this->now()->getTimestamp();
+        $token = fn (mixed $nbf): string => JwtSigner::sign($this->claims() + ['nbf' => $nbf], self::key());
+
+        $this->assertSame(LtiException::NOT_YET_VALID, $this->reasonOf(fn () => (new JwtVerifier)->verify($token($now + 250), $keys, $this->now())));
+        $this->assertSame(LtiException::NOT_YET_VALID, $this->reasonOf(fn () => (new JwtVerifier)->verify($token($now + 60.5), $keys, $this->now())));
+
+        foreach (['morgen', (string) $now, null, true, []] as $invalid) {
+            $this->assertSame(LtiException::INVALID_CLAIM, $this->reasonOf(fn () => (new JwtVerifier)->verify($token($invalid), $keys, $this->now())));
+        }
+
+        foreach ([$now - 10, $now, $now + 60, $now - 0.5] as $valid) {
+            $this->assertSame($valid, (new JwtVerifier)->verify($token($valid), $keys, $this->now())['nbf']);
+        }
     }
 
     public function test_roles_match_principal_and_sub_roles(): void {

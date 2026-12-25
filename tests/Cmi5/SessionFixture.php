@@ -46,8 +46,9 @@ trait SessionFixture {
      * Ein Statement der AU mit korrekter Kontextvorlage.
      *
      * @param  array<string, mixed>  $result
+     * @param  array<string, mixed>  $extensions
      */
-    private function auStatement(string $verb, array $result = [], bool $defined = true, bool $moveOn = false): Statement {
+    private function auStatement(string $verb, array $result = [], bool $defined = true, bool $moveOn = false, array $extensions = []): Statement {
         $categories = [];
         if ($defined) {
             $categories[] = ['id' => Cmi5::CATEGORY_CMI5];
@@ -59,7 +60,7 @@ trait SessionFixture {
         $context = [
             'registration' => self::REGISTRATION,
             'contextActivities' => ['grouping' => [['id' => self::PUBLISHER_ID]]],
-            'extensions' => [Cmi5::EXTENSION_SESSION_ID => self::SESSION_ID],
+            'extensions' => [Cmi5::EXTENSION_SESSION_ID => self::SESSION_ID] + $extensions,
         ];
         if ($categories !== []) {
             $context['contextActivities']['category'] = $categories;

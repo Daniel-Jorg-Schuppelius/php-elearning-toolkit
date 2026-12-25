@@ -28,14 +28,26 @@ use Throwable;
  * kommt — sonst ließe sich der öffentliche Schlüssel als HMAC-Geheimnis
  * missbrauchen.
  *
+ * **Begrenzte Laufzeit.** Ein Token, das länger als einen Tag gilt, wird
+ * abgelehnt: Solange es gilt, muss seine Nonce gespeichert bleiben (Security
+ * Framework 5.1.3), und ein mitgeschnittenes bliebe entsprechend lange brauchbar.
+ *
  * Aussteller, Empfänger und Nonce prüft die jeweilige Nachrichtenprüfung; hier
  * geht es nur um Echtheit und Zeit.
  */
 final class JwtVerifier {
-    public function __construct(private readonly int $leewaySeconds = 60) {}
+    /**
+     * @param  int|null  $maxLifetimeSeconds  größter Abstand von `iat` bis `exp`; null schaltet die Prüfung ab
+     */
+    public function __construct(
+        private readonly int $leewaySeconds = 60,
+        private readonly ?int $maxLifetimeSeconds = 86400,
+    ) {}
 
     /**
      * @return array<string, mixed> die Claims
+     *
+     * @throws LtiException
      */
     public function verify(string $jwt, JWKSet $keys, DateTimeImmutable $now): array {
         try {
@@ -48,7 +60,20 @@ final class JwtVerifier {
             throw new LtiException(LtiException::MALFORMED_TOKEN, 'signatures');
         }
 
+        $payload = $jws->getPayload();
+
+        // Eine leere Nutzlast hieße „abgetrennt"; LTI überträgt sie immer mit.
+        if ($payload === null || $payload === '') {
+            throw new LtiException(LtiException::MALFORMED_TOKEN, 'payload');
+        }
+
         $header = $jws->getSignature(0)->getProtectedHeader();
+
+        // RFC 7515, Abschnitt 4.1.11: Wer eine als kritisch markierte Erweiterung nicht versteht,
+        // muss das Token ablehnen. LTI kennt keine solche Erweiterung.
+        if (array_key_exists('crit', $header)) {
+            throw new LtiException(LtiException::MALFORMED_TOKEN, 'crit');
+        }
 
         if (($header['alg'] ?? null) !== 'RS256') {
             throw new LtiException(LtiException::UNSUPPORTED_ALGORITHM, is_string($header['alg'] ?? null) ? $header['alg'] : '');
@@ -67,12 +92,18 @@ final class JwtVerifier {
             throw new LtiException(LtiException::UNSUPPORTED_ALGORITHM, 'kty');
         }
 
-        if (!(new JWSVerifier(new AlgorithmManager([new RS256])))->verifyWithKey($jws, $key->toPublic(), 0)) {
+        try {
+            $authentic = (new JWSVerifier(new AlgorithmManager([new RS256])))->verifyWithKey($jws, $key->toPublic(), 0);
+        } catch (Throwable $e) {
+            throw new LtiException(LtiException::INVALID_SIGNATURE, '', $e);
+        }
+
+        if (!$authentic) {
             throw new LtiException(LtiException::INVALID_SIGNATURE);
         }
 
         try {
-            $claims = json_decode((string) $jws->getPayload(), true, 64, JSON_THROW_ON_ERROR);
+            $claims = json_decode($payload, true, 64, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
             throw new LtiException(LtiException::MALFORMED_TOKEN, 'payload', $e);
         }
@@ -95,8 +126,39 @@ final class JwtVerifier {
         if ($timestamp < $claims['iat'] - $this->leewaySeconds) {
             throw new LtiException(LtiException::ISSUED_IN_FUTURE);
         }
+        if (array_key_exists('nbf', $claims)) {
+            // RFC 7519: eine Zahl, auch mit Nachkommastellen.
+            if (!is_int($claims['nbf']) && !is_float($claims['nbf'])) {
+                throw new LtiException(LtiException::INVALID_CLAIM, 'nbf');
+            }
+            if ($timestamp < $claims['nbf'] - $this->leewaySeconds) {
+                throw new LtiException(LtiException::NOT_YET_VALID);
+            }
+        }
+        if ($this->maxLifetimeSeconds !== null && $this->maxLifetimeSeconds < $claims['exp'] - $claims['iat']) {
+            throw new LtiException(LtiException::INVALID_CLAIM, 'exp');
+        }
 
         /** @var array<string, mixed> $claims */
         return $claims;
+    }
+
+    /**
+     * Bis wann die Nonce eines geprüften Tokens gesperrt bleiben muss: mindestens
+     * die gewünschte Zeit, aber nie kürzer, als {@see verify()} das Token annimmt.
+     *
+     * @param  array<string, mixed>  $claims  Ergebnis von {@see verify()}
+     */
+    public function nonceExpiry(array $claims, DateTimeImmutable $now, int $lifetimeSeconds): DateTimeImmutable {
+        $byLifetime = $now->modify('+' . $lifetimeSeconds . ' seconds');
+        $expiry = $claims['exp'] ?? null;
+
+        if (!is_int($expiry)) {
+            return $byLifetime;
+        }
+
+        $byToken = $now->setTimestamp(min($expiry, PHP_INT_MAX - $this->leewaySeconds - 1) + $this->leewaySeconds + 1);
+
+        return $byToken > $byLifetime ? $byToken : $byLifetime;
     }
 }

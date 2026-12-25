@@ -12,19 +12,36 @@ declare(strict_types=1);
 
 namespace ELearningToolkit\Scorm;
 
+use ELearningToolkit\Package\PackageReference;
+
 /**
  * Startpfad eines Pakets für eine URL kodieren.
  *
  * Jedes Segment einzeln: Wer den ganzen Pfad kodiert, macht aus `/` ein `%2F`,
  * und relative Verweise im Paket (`js/app.js`, `../bilder/a.png`) zeigen ins
- * Leere. Die Abfrage bleibt, wie das Manifest sie nennt.
+ * Leere. Bereits kodierte Zeichen (`my%20file.html`) werden nicht noch einmal
+ * kodiert. Abfrage und Fragment bleiben, wie das Manifest sie nennt.
+ *
+ * `..`-Segmente werden aufgelöst und enden spätestens am Paketordner, wie im
+ * Browser am Wurzelpfad.
  */
 final class LaunchPath {
     public static function encode(string $href): string {
-        [$path, $query] = array_pad(explode('?', ltrim($href, '/'), 2), 2, null);
+        [$path, $suffix] = PackageReference::split($href);
+        $segments = [];
 
-        $encoded = implode('/', array_map('rawurlencode', explode('/', (string) $path)));
+        foreach (explode('/', $path) as $segment) {
+            $name = rawurldecode($segment);
 
-        return $encoded . ($query !== null && $query !== '' ? '?' . $query : '');
+            if ($name === '..') {
+                array_pop($segments);
+            } elseif ($name !== '' && $name !== '.') {
+                $segments[] = rawurlencode($name);
+            }
+        }
+
+        $encoded = implode('/', $segments);
+
+        return $encoded . ($encoded !== '' && PackageReference::namesDirectory($path) ? '/' : '') . ($suffix !== '?' ? $suffix : '');
     }
 }

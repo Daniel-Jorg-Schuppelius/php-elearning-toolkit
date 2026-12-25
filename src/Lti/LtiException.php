@@ -24,6 +24,7 @@ final class LtiException extends RuntimeException {
     public const INVALID_SIGNATURE = 'invalid_signature';
     public const EXPIRED = 'expired';
     public const ISSUED_IN_FUTURE = 'issued_in_future';
+    public const NOT_YET_VALID = 'not_yet_valid';
     public const MISSING_CLAIM = 'missing_claim';
     public const INVALID_CLAIM = 'invalid_claim';
     public const ISSUER_MISMATCH = 'issuer_mismatch';
