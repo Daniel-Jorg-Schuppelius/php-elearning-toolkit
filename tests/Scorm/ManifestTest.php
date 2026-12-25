@@ -13,7 +13,7 @@ declare(strict_types=1);
 namespace Tests\Scorm;
 
 use ELearningToolkit\Package\PackageException;
-use ELearningToolkit\Scorm\{Manifest, ScormVersion};
+use ELearningToolkit\Scorm\{Manifest, ManifestItem, ScormVersion};
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -230,5 +230,186 @@ XML;
 XML;
 
         $this->assertSame('scormcontent/index.html', Manifest::fromXml($xml)->launchHref);
+    }
+
+    private function reasonOf(string $xml): string {
+        try {
+            Manifest::fromXml($xml);
+        } catch (PackageException $e) {
+            return $e->reason;
+        }
+
+        $this->fail('Erwartete PackageException blieb aus.');
+    }
+
+    private function manifest(string $items, string $resources, string $attributes = ''): string {
+        return '<?xml version="1.0"?><manifest ' . $attributes . ' xmlns:adlcp="http://www.adlnet.org/xsd/adlcp_rootv1p2">'
+            . '<organizations><organization identifier="O"><title>T</title>' . $items . '</organization></organizations>'
+            . $resources . '</manifest>';
+    }
+
+    /**
+     * Elearning-02: Interne Entitäten vervielfachen sich erst beim Lesen. Ohne die
+     * Ablehnung braucht der Titel hier 400 MB.
+     */
+    public function test_a_document_type_is_rejected_in_every_encoding(): void {
+        $xml = '<!DOCTYPE manifest [<!ENTITY a "' . str_repeat('a', 200000) . '">]>'
+            . '<manifest><organizations><organization><title>' . str_repeat('&a;', 2000) . '</title></organization></organizations></manifest>';
+        $utf16 = static fn (string $encoding): string => (string) mb_convert_encoding('<?xml version="1.0" encoding="UTF-16"?>' . $xml, $encoding, 'UTF-8');
+
+        $documents = [
+            'ohne Deklaration' => $xml,
+            'UTF-8' => '<?xml version="1.0"?>' . $xml,
+            'UTF-8 mit BOM, Kommentar und Verarbeitungsanweisung' => "\xEF\xBB\xBF" . '<?xml version="1.0"?>' . "\n<!-- <manifest> -->\n<?pi x?>" . $xml,
+            'UTF-16LE mit BOM' => "\xFF\xFE" . $utf16('UTF-16LE'),
+            'UTF-16BE mit BOM' => "\xFE\xFF" . $utf16('UTF-16BE'),
+            'UTF-16LE ohne BOM' => $utf16('UTF-16LE'),
+            'UTF-32BE' => "\x00\x00\xFE\xFF" . mb_convert_encoding($xml, 'UTF-32BE', 'UTF-8'),
+            'EBCDIC' => (string) iconv('UTF-8', 'CP037', '<?xml version="1.0" encoding="CP037"?>' . $xml),
+            'EBCDIC hinter lesbarer Deklaration' => '<?xml version="1.0" encoding="CP037"?>' . iconv('UTF-8', 'CP037', $xml),
+        ];
+
+        $before = memory_get_usage();
+        memory_reset_peak_usage();
+
+        foreach ($documents as $label => $document) {
+            $this->assertSame(PackageException::UNREADABLE, $this->reasonOf($document), $label);
+        }
+
+        $this->assertLessThan(32 * 1024 * 1024, memory_get_peak_usage() - $before);
+    }
+
+    public function test_a_document_type_inside_the_text_is_harmless(): void {
+        $manifest = Manifest::fromXml('<?xml version="1.0"?><!-- <!DOCTYPE html> --><manifest><organizations><organization>'
+            . '<title><![CDATA[Was <!DOCTYPE html> und <!ENTITY> bedeuten]]></title></organization></organizations></manifest>');
+
+        $this->assertSame('Was <!DOCTYPE html> und <!ENTITY> bedeuten', $manifest->title);
+    }
+
+    public function test_utf_16_manifests_are_read(): void {
+        $xml = str_replace('encoding="UTF-8"', 'encoding="UTF-16"', $this->scorm12());
+
+        $manifest = Manifest::fromXml("\xFF\xFE" . mb_convert_encoding($xml, 'UTF-16LE', 'UTF-8'));
+
+        $this->assertSame('Brandschutzunterweisung', $manifest->title);
+        $this->assertSame('start.html', $manifest->launchHref);
+    }
+
+    public function test_an_oversized_manifest_is_not_parsed(): void {
+        $this->assertSame(PackageException::UNREADABLE, $this->reasonOf($this->manifest('<!--' . str_repeat('x', 11 * 1024 * 1024) . '-->', '')));
+        $this->assertSame(PackageException::UNREADABLE, $this->reasonOf($this->manifest(str_repeat('<item/>', 300000), '')));
+    }
+
+    /** Jede Datei eine eigene Ressource: Das kam vor und dauerte früher quadratisch lange. */
+    public function test_thousands_of_resources_are_read_in_one_pass(): void {
+        $items = '';
+        $resources = '';
+
+        for ($i = 0; $i < 8000; $i++) {
+            $items .= '<item identifier="I' . $i . '" identifierref="R' . $i . '"><title>Teil ' . $i . '</title></item>';
+            $resources .= '<resource identifier="R' . $i . '" adlcp:scormtype="sco" href="teil' . $i . '.html"/>';
+        }
+
+        $start = microtime(true);
+        $manifest = Manifest::fromXml($this->manifest($items, '<resources>' . $resources . '</resources>'));
+
+        $this->assertCount(8000, $manifest->items);
+        $this->assertSame('teil7999.html', $manifest->items[7999]->href);
+        $this->assertTrue($manifest->items[7999]->isSco);
+        $this->assertLessThan(3.0, microtime(true) - $start);
+    }
+
+    /** Elearning-11: Anfügen nach IMS CP 1.1.4, Abschnitt 4.2. */
+    public function test_item_parameters_belong_to_the_launch_address(): void {
+        $cases = [
+            ['index.html', '?mode=x', 'index.html?mode=x'],
+            ['index.html', 'mode=x', 'index.html?mode=x'],
+            ['index.html', '&amp;?mode=x&amp;y=1', 'index.html?mode=x&y=1'],
+            ['index.html?lang=de', '?mode=x', 'index.html?lang=de&mode=x'],
+            ['index.html', '#seite2', 'index.html#seite2'],
+            ['index.html#seite1', '#seite2', 'index.html#seite1'],
+            ['index.html', '?', 'index.html'],
+            ['index.html', '', 'index.html'],
+        ];
+
+        foreach ($cases as [$href, $parameters, $expected]) {
+            $manifest = Manifest::fromXml($this->manifest(
+                '<item identifier="I" identifierref="R" parameters="' . $parameters . '"/>',
+                '<resources><resource identifier="R" href="' . $href . '"/></resources>',
+            ));
+
+            $this->assertSame($expected, $manifest->launchHref, $href . ' + ' . $parameters);
+            $this->assertSame($expected, $manifest->items[0]->launchHref());
+            $this->assertSame($href, $manifest->items[0]->href, 'Die Datei selbst bleibt ohne Parameter lesbar.');
+        }
+    }
+
+    public function test_xml_base_is_chained_from_the_root(): void {
+        $item = '<item identifier="I" identifierref="R"/>';
+        $cases = [
+            ['xml:base="root/"', '', '', 'root/index.html'],
+            ['xml:base="root/"', 'xml:base="inhalt/"', 'xml:base="teil"', 'root/inhalt/teil/index.html'],
+            ['', 'xml:base="inhalt/"', 'xml:base="../anders/"', 'anders/index.html'],
+            ['xml:base="root/"', 'xml:base="https://cdn.example.org/kurs/"', 'xml:base="teil/"', 'https://cdn.example.org/kurs/teil/index.html'],
+        ];
+
+        foreach ($cases as [$manifest, $resources, $resource, $expected]) {
+            $xml = $this->manifest($item, '<resources ' . $resources . '><resource identifier="R" ' . $resource . ' href="index.html"/></resources>', $manifest);
+
+            $this->assertSame($expected, Manifest::fromXml($xml)->launchHref);
+        }
+    }
+
+    public function test_the_base_of_a_sub_manifest_replaces_that_of_its_parent(): void {
+        $xml = $this->manifest(
+            '<item identifier="I" identifierref="R"/>',
+            '<manifest xml:base="unter/"><resources xml:base="b/"><resource identifier="R" href="index.html"/></resources></manifest>',
+            'xml:base="root/"',
+        );
+
+        $this->assertSame('unter/b/index.html', Manifest::fromXml($xml)->launchHref);
+    }
+
+    /** Elearning-10: Verweise bleiben im Paket oder nennen eine Webadresse. */
+    public function test_references_are_normalised(): void {
+        $cases = [
+            'inhalt\\index.html' => 'inhalt/index.html',
+            './inhalt/../index.html' => 'index.html',
+            '/index.html' => 'index.html',
+            '/javascript:alert(1)' => 'javascript%3Aalert(1)',
+            'my%20file.html?x=../y#z' => 'my%20file.html?x=../y#z',
+            'https://cdn.example.org/a.html' => 'https://cdn.example.org/a.html',
+        ];
+
+        foreach ($cases as $href => $expected) {
+            $xml = $this->manifest('<item identifier="I" identifierref="R"/>', '<resources><resource identifier="R" href="' . $href . '"/></resources>');
+
+            $this->assertSame($expected, Manifest::fromXml($xml)->launchHref, $href);
+        }
+    }
+
+    public function test_a_launch_address_outside_the_package_is_rejected(): void {
+        $hrefs = [
+            '../../anderes-paket/index.html', '%2e%2e/index.html', '..\\index.html', '//evil.example/a.html', '/\\evil.example/a.html',
+            'javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd', 'C:\\kurs\\index.html', 'https:///a.html', 'a%2F..%2F..%2Fb.html', '?x=1',
+        ];
+
+        foreach ($hrefs as $href) {
+            $resources = '<resources><resource identifier="R" href="' . $href . '"/></resources>';
+
+            $this->assertSame(PackageException::PATH_ESCAPE, $this->reasonOf($this->manifest('<item identifier="I" identifierref="R"/>', $resources)), $href);
+            $this->assertSame(PackageException::PATH_ESCAPE, $this->reasonOf('<manifest>' . $resources . '</manifest>'), $href);
+        }
+    }
+
+    public function test_an_unusable_reference_further_down_does_not_reject_the_package(): void {
+        $manifest = Manifest::fromXml($this->manifest(
+            '<item identifier="A"><title>Kapitel</title></item><item identifier="B" identifierref="RB"/><item identifier="C" identifierref="RC" parameters="?x=1"/>',
+            '<resources><resource identifier="RB" href="b.html"/><resource identifier="RC" href="../c.html"/></resources>',
+        ));
+
+        $this->assertSame('b.html', $manifest->launchHref);
+        $this->assertSame([null, 'b.html', null], array_map(static fn (ManifestItem $item): ?string => $item->href, $manifest->items));
+        $this->assertNull($manifest->items[2]->launchHref());
     }
 }

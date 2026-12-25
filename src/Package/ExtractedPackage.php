@@ -27,8 +27,38 @@ final class ExtractedPackage {
         public readonly int $bytes,
     ) {}
 
-    /** Verweis aus der Paketbeschreibung auf einen Pfad relativ zum Zielordner. */
+    /**
+     * Verweis aus der Paketbeschreibung auf einen Verweis relativ zum Zielordner,
+     * samt Abfrage und Fragment. Das Ergebnis ist wie der Verweis selbst eine
+     * URI-Referenz; für eine Adresse kodiert sie `Scorm\LaunchPath`. Webadressen
+     * bleiben unverändert.
+     *
+     * @throws PackageException wenn der Verweis aus dem Paket hinausführt
+     */
     public function resolve(string $href): string {
-        return $this->descriptorDirectory . ltrim($href, '/');
+        if (PackageReference::isWebUrl($href)) {
+            return $href;
+        }
+
+        // Der Ordner ist ein Dateipfad; diese Zeichen bekämen im Verweis eine Bedeutung.
+        $directory = preg_replace_callback(
+            '/[%?#:\x00-\x1F\x7F]/',
+            static fn (array $match): string => rawurlencode($match[0]),
+            $this->descriptorDirectory,
+        ) ?? $this->descriptorDirectory;
+
+        if ($href === '') {
+            return $directory;
+        }
+
+        // Vor dem Zusammensetzen prüfen: Der Ordner davor verdeckte Schema und Host.
+        $outside = PackageReference::hasScheme($href) || str_starts_with(PackageReference::split($href)[0], '//');
+        $resolved = $outside ? null : PackageReference::normalize($directory . $href);
+
+        if ($resolved === null) {
+            throw new PackageException(PackageException::PATH_ESCAPE, 'Der Verweis führt aus dem Paket hinaus.');
+        }
+
+        return $resolved;
     }
 }

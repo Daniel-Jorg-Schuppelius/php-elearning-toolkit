@@ -143,6 +143,120 @@ final class StatementValidatorTest extends TestCase {
         $this->assertContains('invalid_iri@result.extensions.punkte', $this->problems($this->statement(['result' => ['extensions' => ['punkte' => 3]]])));
     }
 
+    /**
+     * @param  array<string, mixed>  $definition
+     * @return list<string>
+     */
+    private function definitionProblems(array $definition): array {
+        return $this->problems($this->statement(['object' => ['id' => 'https://example.org/frage', 'definition' => $definition]]));
+    }
+
+    /** Elearning-12: xAPI 1.0.3, 2.4.4.1. */
+    public function test_interaction_definitions(): void {
+        $choices = [['id' => 'a', 'description' => ['de' => 'Erste']], ['id' => 'b']];
+
+        foreach (['true-false', 'choice', 'fill-in', 'long-fill-in', 'matching', 'performance', 'sequencing', 'likert', 'numeric', 'other'] as $type) {
+            $this->assertSame([], $this->definitionProblems(['interactionType' => $type, 'correctResponsesPattern' => ['a[,]b']]), $type);
+        }
+        foreach (['choices', 'scale', 'source', 'target', 'steps'] as $list) {
+            $this->assertSame([], $this->definitionProblems(['interactionType' => 'other', $list => $choices]), $list);
+        }
+
+        $path = '@object.definition.';
+
+        foreach (['quatsch', 'Choice', '', null, true, ['choice']] as $type) {
+            $this->assertSame(['invalid_interaction' . $path . 'interactionType'], $this->definitionProblems(['interactionType' => $type]));
+        }
+
+        $this->assertSame(['missing_property' . $path . 'interactionType'], $this->definitionProblems(['choices' => $choices]));
+        $this->assertSame(['missing_property' . $path . 'interactionType'], $this->definitionProblems(['correctResponsesPattern' => ['a']]));
+
+        $cases = [
+            ['correctResponsesPattern', null, 'invalid_type' . $path . 'correctResponsesPattern'],
+            ['correctResponsesPattern', 'a', 'invalid_type' . $path . 'correctResponsesPattern'],
+            ['correctResponsesPattern', ['a', 5], 'invalid_type' . $path . 'correctResponsesPattern[1]'],
+            ['correctResponsesPattern', ['x' => 'a'], 'invalid_type' . $path . 'correctResponsesPattern'],
+            ['choices', 'x', 'invalid_type' . $path . 'choices'],
+            ['scale', 5, 'invalid_type' . $path . 'scale'],
+            ['source', null, 'invalid_type' . $path . 'source'],
+            ['target', ['id' => 'a'], 'invalid_type' . $path . 'target'],
+            ['steps', ['a'], 'invalid_type' . $path . 'steps[0]'],
+            ['choices', [['description' => ['de' => 'x']]], 'missing_property' . $path . 'choices[0].id'],
+            ['choices', [['id' => 5]], 'invalid_type' . $path . 'choices[0].id'],
+            ['choices', [['id' => 'a'], ['id' => 'a']], 'invalid_interaction' . $path . 'choices[1].id'],
+            ['choices', [['id' => 'a', 'description' => 'x']], 'invalid_language_map' . $path . 'choices[0].description'],
+            ['choices', [['id' => 'a', 'punkte' => 1]], 'unknown_property' . $path . 'choices[0].punkte'],
+        ];
+
+        foreach ($cases as [$property, $value, $expected]) {
+            $this->assertSame([$expected], $this->definitionProblems(['interactionType' => 'choice', $property => $value]), $expected);
+        }
+    }
+
+    /** Elearning-12: xAPI 1.0.3, 2.3.2. */
+    public function test_voiding_needs_a_statement_reference(): void {
+        $voided = ['verb' => ['id' => Verbs::VOIDED]];
+        $reference = ['objectType' => 'StatementRef', 'id' => '9fe4b3f2-6b1e-4c2a-8f1d-2a3b4c5d6e7f'];
+
+        $this->assertSame(['invalid_object@object'], $this->problems($this->statement($voided)));
+        $this->assertSame(['invalid_object@object'], $this->problems($this->statement($voided + ['object' => ['objectType' => 'Agent', 'mbox' => 'mailto:b@example.org']])));
+        $this->assertSame([], $this->problems($this->statement($voided + ['object' => $reference])));
+    }
+
+    /** Elearning-12: xAPI 1.0.3, 2.4.9 — für OAuth: Anwendung und Nutzer. */
+    public function test_an_authority_group_is_anonymous_and_has_two_agents(): void {
+        $agent = static fn (string $name): array => ['account' => ['homePage' => 'https://lms.example.org', 'name' => $name]];
+        $group = static fn (string ...$names): array => ['authority' => ['objectType' => 'Group', 'member' => array_map($agent, array_values($names))]];
+
+        $this->assertSame([], $this->problems($this->statement(['authority' => $agent('lrs')])));
+        $this->assertSame([], $this->problems($this->statement($group('app', 'nutzer'))));
+        $this->assertSame(['invalid_group@authority'], $this->problems($this->statement($group('app'))));
+        $this->assertSame(['invalid_group@authority'], $this->problems($this->statement($group('app', 'nutzer', 'dritter'))));
+
+        $identified = $group('app', 'nutzer');
+        $identified['authority']['mbox'] = 'mailto:gruppe@example.org';
+        $this->assertSame(['invalid_group@authority'], $this->problems($this->statement($identified)));
+    }
+
+    /** Elearning-12: xAPI 1.0.3, 2.4.11. */
+    public function test_attachments_name_media_type_and_hash(): void {
+        $attachment = static fn (array $changes): array => ['attachments' => [array_replace([
+            'usageType' => 'https://example.org/zertifikat', 'display' => ['de' => 'Zertifikat'], 'contentType' => 'application/pdf', 'length' => 27, 'sha2' => str_repeat('ab', 32),
+        ], $changes)]];
+
+        foreach (['application/pdf', 'text/plain; charset=ascii', 'image/svg+xml', 'application/vnd.ms-excel'] as $type) {
+            $this->assertSame([], $this->problems($this->statement($attachment(['contentType' => $type]))), $type);
+        }
+        foreach (['', 'pdf', 'application/', '/pdf', "text/plain\n", null, 5] as $type) {
+            $this->assertSame(['invalid_type@attachments[0].contentType'], $this->problems($this->statement($attachment(['contentType' => $type]))));
+        }
+        foreach (['', ' ', null, 5] as $hash) {
+            $this->assertSame(['invalid_type@attachments[0].sha2'], $this->problems($this->statement($attachment(['sha2' => $hash]))));
+        }
+    }
+
+    /** Elearning-13: Ein loser Vergleich hielt `true` für „Activity", `??` übersah null. */
+    public function test_the_object_type_is_a_known_string(): void {
+        foreach ([true, 1, null, [], 'activity', 'Quatsch'] as $type) {
+            $label = (string) json_encode($type);
+
+            $this->assertSame(['invalid_object@object.objectType'], $this->problems($this->statement(['object' => ['objectType' => $type, 'id' => 'https://example.org/a']])), $label);
+            $this->assertSame(['invalid_agent@actor.objectType'], $this->problems($this->statement(['actor' => ['objectType' => $type, 'mbox' => 'mailto:a@example.org']])), $label);
+            $this->assertSame(['invalid_agent@actor.member[0]'], $this->problems($this->statement(['actor' => ['objectType' => 'Group', 'member' => [['objectType' => $type, 'mbox' => 'mailto:a@example.org']]]])), $label);
+            $this->assertSame(['invalid_object@context.contextActivities.parent'], $this->problems($this->statement(['context' => ['contextActivities' => ['parent' => ['objectType' => $type, 'id' => 'https://example.org/a']]]])), $label);
+        }
+    }
+
+    /** Elearning-13: RFC 3339, 5.6 — Stunde bis 23, Minute bis 59. */
+    public function test_the_offset_of_a_timestamp_has_a_range(): void {
+        foreach (['+14:00', '-12:00', '+05:45', '+23:59', '+02', '+0000', '+00:00'] as $offset) {
+            $this->assertTrue(StatementValidator::isTimestamp('2026-01-01T10:00:00' . $offset), $offset);
+        }
+        foreach (['+99:99', '+24:00', '-24', '+02:60', '+0260', '-00', '-00:00'] as $offset) {
+            $this->assertFalse(StatementValidator::isTimestamp('2026-01-01T10:00:00' . $offset), $offset);
+        }
+    }
+
     public function test_assert_valid_reports_the_first_violation(): void {
         try {
             (new StatementValidator)->assertValid($this->statement(['verb' => ['id' => 'x']]));

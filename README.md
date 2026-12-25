@@ -13,7 +13,7 @@ IRI-Prüfung) und `web-token/jwt-library` 4.x für LTI.
 
 | Bereich | Wichtige Klassen | Zweck |
 | --- | --- | --- |
-| Pakete | `Package\PackageExtractor`, `Package\ExtractedPackage` | Lernpakete sicher entpacken (Zip-Slip, ausführbare Dateien, Größen), Paketbeschreibung im Unterordner finden |
+| Pakete | `Package\PackageExtractor`, `Package\ExtractedPackage` | Lernpakete sicher entpacken (Zip-Slip, ausführbare Dateien, Größe, Einträge, Verhältnis), Paketbeschreibung im Unterordner finden |
 | SCORM | `Scorm\Manifest`, `Scorm\CompletionRule`, `Scorm\Score`, `Scorm\LaunchPath` | Manifest namensraum-agnostisch lesen, Abschlussregel für 1.2 und 2004 |
 | xAPI | `XApi\StatementValidator`, `XApi\Statement`, `XApi\ProgressRule` | Statements nach xAPI 1.0.3 prüfen und auf Fortschritt abbilden |
 | cmi5 | `Cmi5\CourseStructure`, `Cmi5\LaunchUrl`, `Cmi5\LaunchData`, `Cmi5\Session`, `Cmi5\StatementRules`, `Cmi5\LmsStatements` | Kursstruktur, Start, Sitzungsregeln für AU-Statements, Statements des LMS |
@@ -28,6 +28,12 @@ IRI-Prüfung) und `web-token/jwt-library` 4.x für LTI.
   Nonce-Speicher (`Lti\NonceStore`) kommen vom Aufrufer.
 - **Abgeschlossen ist nicht bestanden.** In SCORM, xAPI und cmi5 gleich: Ein
   `completed` mit Misserfolg erfüllt keine Einheit.
+- **Fremde Pakete haben Grenzen.** Vorgabe: 512 MB entpackt, 5000 Dateien, 20000
+  Einträge samt Ordnern, ab 64 MB höchstens das Hundertfache der Archivgröße; die
+  Paketbeschreibung bis 10 MB und ohne `DOCTYPE`. Geschrieben wird blockweise, nach
+  einem Fehler bleibt nichts vom Paket liegen. Serverskripte, `web.config` und
+  Dateien mit Punkt am Anfang werden ausgelassen — der Zielordner gehört trotzdem
+  außerhalb der Web-Wurzel.
 - **LTI nur mit RS256.** `none` und symmetrische Verfahren werden abgelehnt, bevor
   ein Schlüssel ins Spiel kommt; jeder Schlüssel trägt eine `kid`; zusätzliche,
   nicht vertrauenswürdige Empfänger in `aud` werden abgelehnt; die Nonce wird erst
@@ -46,7 +52,7 @@ try {
     $manifest = Manifest::fromXml($package->descriptorXml);
     $launch = $package->resolve((string) $manifest->launchHref);
 } catch (PackageException $e) {
-    // $e->reason: unreadable, too_many_files, too_large, path_escape, manifest_missing, …
+    // $e->reason: unreadable, too_many_files, too_large, path_escape, manifest_missing, manifest_ambiguous, …
 }
 ```
 

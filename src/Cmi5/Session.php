@@ -38,6 +38,12 @@ final class Session {
         public readonly bool $initialized = false,
         public readonly bool $terminated = false,
         public readonly bool $abandoned = false,
+        /**
+         * Konto des Lernenden aus dem Start ({@see Actor::forAccount()}). Ist es
+         * genannt, nimmt {@see StatementRules::check()} kein anderes an.
+         */
+        public readonly ?string $actorHomePage = null,
+        public readonly ?string $actorName = null,
     ) {}
 
     /**
@@ -55,6 +61,8 @@ final class Session {
         bool $waived = false,
         ?MoveOn $moveOn = null,
         ?float $masteryScore = null,
+        ?string $actorHomePage = null,
+        ?string $actorName = null,
     ): self {
         return new self(
             strtolower($registration),
@@ -67,6 +75,8 @@ final class Session {
             $completed,
             $passed,
             $waived,
+            actorHomePage: $actorHomePage,
+            actorName: $actorName,
         );
     }
 
@@ -102,6 +112,8 @@ final class Session {
             $initialized ?? $this->initialized,
             $terminated ?? $this->terminated,
             $abandoned ?? $this->abandoned,
+            $this->actorHomePage,
+            $this->actorName,
         );
     }
 }

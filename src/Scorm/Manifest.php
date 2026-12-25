@@ -12,9 +12,9 @@ declare(strict_types=1);
 
 namespace ELearningToolkit\Scorm;
 
-use CommonToolkit\Helper\Data\XmlHelper;
-use ELearningToolkit\Package\PackageException;
-use SimpleXMLElement;
+use DOMElement;
+use DOMXPath;
+use ELearningToolkit\Package\{DescriptorXml, PackageException, PackageReference};
 
 /**
  * Parser für `imsmanifest.xml`.
@@ -24,10 +24,11 @@ use SimpleXMLElement;
  * Attributnamen (`scormtype` vs. `scormType`). Wer auf feste Präfixe parst,
  * scheitert am ersten Paket eines anderen Autorenwerkzeugs.
  *
- * **Keine Entitäten.** Geladen wird über {@see XmlHelper::safeLoadString()}.
- * `LIBXML_NOENT` ersetzt Entitäten, statt sie zu unterbinden, und löste in einer
- * früheren Fassung `<!ENTITY x SYSTEM "file:///…">` auf — der Dateiinhalt landete
- * im Titel. Ein Manifest braucht keine Entitäten.
+ * **Fremder Inhalt.** Geladen wird über {@see DescriptorXml} — ohne Dokumenttyp
+ * und in begrenzter Größe. Verweise zeigen in das Paket oder auf eine
+ * Webadresse; führt die Startadresse woanders hin, wird das Manifest abgelehnt.
+ *
+ * Ob die Startdatei im Paket liegt, prüft der Parser nicht: Er sieht nur das XML.
  */
 final class Manifest {
     /**
@@ -36,35 +37,31 @@ final class Manifest {
     private function __construct(
         public readonly ScormVersion $version,
         public readonly string $title,
+        /** Startadresse des ersten startbaren Eintrags samt seiner `parameters`. */
         public readonly ?string $launchHref,
         public readonly array $items,
     ) {}
 
+    /** @throws PackageException */
     public static function fromXml(string $xml): self {
-        $element = XmlHelper::safeLoadString($xml);
+        $root = DescriptorXml::load($xml);
+        $document = $root?->ownerDocument;
 
-        if ($element === false) {
+        if ($root === null || $document === null) {
             throw new PackageException(PackageException::UNREADABLE, 'Das Manifest ist kein gültiges XML.');
         }
 
-        $version = self::detectVersion($element);
-        $resources = self::readResources($element);
-        [$title, $items] = self::readOrganization($element, $resources);
-
-        $launch = null;
-        foreach ($items as $item) {
-            if ($item->href !== null) {
-                $launch = $item->href;
-                break;
-            }
-        }
+        $xpath = new DOMXPath($document);
+        $version = self::detectVersion($xpath, $root);
+        $resources = self::readResources($xpath);
+        [$title, $items, $launch] = self::readOrganization($xpath, $resources);
 
         // Manche Pakete führen nur Ressourcen ohne Organisation: dann gilt die
         // erste startbare Ressource.
         if ($launch === null) {
             foreach ($resources as $resource) {
-                if ($resource['href'] !== null) {
-                    $launch = $resource['href'];
+                if ($resource['has_href']) {
+                    $launch = self::launchable($resource['href']);
                     break;
                 }
             }
@@ -73,13 +70,9 @@ final class Manifest {
         return new self($version, $title, $launch, $items);
     }
 
-    private static function detectVersion(SimpleXMLElement $manifest): ScormVersion {
-        $schemaVersion = '';
-
-        foreach (self::nodes($manifest, '//*[local-name()="schemaversion"]') as $node) {
-            $schemaVersion = trim((string) $node);
-            break;
-        }
+    private static function detectVersion(DOMXPath $xpath, DOMElement $root): ScormVersion {
+        $node = self::elements($xpath, '//*[local-name()="schemaversion"]')[0] ?? null;
+        $schemaVersion = $node !== null ? DescriptorXml::text($node) : '';
 
         // „2004 3rd Edition", „2004 4th Edition", „CAM 1.3" — alles 2004.
         if (str_contains($schemaVersion, '2004') || str_contains($schemaVersion, '1.3')) {
@@ -91,7 +84,9 @@ final class Manifest {
         }
 
         // Ohne verwertbare Angabe entscheidet der Namensraum.
-        foreach (self::namespaces($manifest) as $uri) {
+        $namespaces = simplexml_import_dom($root)?->getDocNamespaces(true);
+
+        foreach (is_array($namespaces) ? $namespaces : [] as $uri) {
             if (str_contains($uri, 'adlcp_v1p3')) {
                 return ScormVersion::Scorm2004;
             }
@@ -101,27 +96,23 @@ final class Manifest {
     }
 
     /**
-     * @return array<string, array{href: string|null, is_sco: bool}>
+     * @return array<string, array{href: string|null, has_href: bool, is_sco: bool}>
      */
-    private static function readResources(SimpleXMLElement $manifest): array {
+    private static function readResources(DOMXPath $xpath): array {
         $resources = [];
 
-        foreach (self::nodes($manifest, '//*[local-name()="resource"]') as $resource) {
-            $identifier = self::attribute($resource, 'identifier');
+        foreach (self::elements($xpath, '//*[local-name()="resource"]') as $resource) {
+            $identifier = DescriptorXml::attribute($resource, 'identifier');
 
             if ($identifier === '') {
                 continue;
             }
 
-            $href = self::attribute($resource, 'href');
-
-            // `xml:base` verschiebt den Bezugspunkt — am <resources>-Block und/oder
-            // an der einzelnen <resource>. Wer es übergeht, sucht im falschen Ordner.
-            $parent = self::nodes($resource, '..')[0] ?? null;
-            $base = self::xmlBase($parent) . self::xmlBase($resource);
+            $href = DescriptorXml::attribute($resource, 'href');
 
             $resources[$identifier] = [
-                'href' => $href !== '' ? $base . $href : null,
+                'href' => $href !== '' ? self::resolve(self::base($resource), $href) : null,
+                'has_href' => $href !== '',
                 'is_sco' => self::isSco($resource),
             ];
         }
@@ -130,108 +121,131 @@ final class Manifest {
     }
 
     /**
-     * @param  array<string, array{href: string|null, is_sco: bool}>  $resources
-     * @return array{0: string, 1: list<ManifestItem>}
+     * @param  array<string, array{href: string|null, has_href: bool, is_sco: bool}>  $resources
+     * @return array{string, list<ManifestItem>, string|null} Titel, Einträge, Startadresse
      */
-    private static function readOrganization(SimpleXMLElement $manifest, array $resources): array {
-        $organizations = self::nodes($manifest, '//*[local-name()="organizations"]');
-        $default = $organizations !== [] ? self::attribute($organizations[0], 'default') : '';
+    private static function readOrganization(DOMXPath $xpath, array $resources): array {
+        $organizations = self::elements($xpath, '//*[local-name()="organizations"]');
+        $default = $organizations !== [] ? DescriptorXml::attribute($organizations[0], 'default') : '';
 
         $chosen = null;
-        foreach (self::nodes($manifest, '//*[local-name()="organization"]') as $organization) {
-            $identifier = self::attribute($organization, 'identifier');
+        foreach (self::elements($xpath, '//*[local-name()="organization"]') as $organization) {
+            $isDefault = $default !== '' && DescriptorXml::attribute($organization, 'identifier') === $default;
 
-            if ($chosen === null || ($default !== '' && $identifier === $default)) {
+            if ($chosen === null || $isDefault) {
                 $chosen = $organization;
             }
 
-            if ($default !== '' && $identifier === $default) {
+            if ($isDefault) {
                 break;
             }
         }
 
         if ($chosen === null) {
-            return ['', []];
-        }
-
-        $title = '';
-        foreach (self::nodes($chosen, './*[local-name()="title"]') as $node) {
-            $title = trim((string) $node);
-            break;
+            return ['', [], null];
         }
 
         $items = [];
-        foreach (self::nodes($chosen, './/*[local-name()="item"]') as $item) {
-            $resource = $resources[self::attribute($item, 'identifierref')] ?? null;
+        $launch = null;
 
-            $itemTitle = '';
-            foreach (self::nodes($item, './*[local-name()="title"]') as $node) {
-                $itemTitle = trim((string) $node);
-                break;
-            }
+        foreach (self::elements($xpath, './/*[local-name()="item"]', $chosen) as $element) {
+            $resource = $resources[DescriptorXml::attribute($element, 'identifierref')] ?? null;
 
-            $items[] = new ManifestItem(
-                self::attribute($item, 'identifier'),
-                $itemTitle,
+            $item = new ManifestItem(
+                DescriptorXml::attribute($element, 'identifier'),
+                self::title($element),
                 $resource['href'] ?? null,
                 $resource['is_sco'] ?? false,
+                DescriptorXml::attribute($element, 'parameters'),
             );
+
+            $items[] = $item;
+
+            if ($launch === null && $resource !== null && $resource['has_href']) {
+                $launch = self::launchable($item->launchHref());
+            }
         }
 
-        return [$title, $items];
+        return [self::title($chosen), $items, $launch];
     }
 
-    /** `xml:base` eines Elements, normalisiert auf „endet mit /" oder leer. */
-    private static function xmlBase(?SimpleXMLElement $element): string {
-        if ($element === null) {
-            return '';
+    private static function title(DOMElement $element): string {
+        $title = DescriptorXml::children($element, 'title')[0] ?? null;
+
+        return $title !== null ? DescriptorXml::text($title) : '';
+    }
+
+    /** Einen späteren Eintrag statt des ersten zu starten, wäre stillschweigend der falsche. */
+    private static function launchable(?string $href): string {
+        return $href ?? throw new PackageException(PackageException::PATH_ESCAPE, 'Die Startadresse führt aus dem Paket hinaus.');
+    }
+
+    private static function resolve(string $base, string $href): ?string {
+        if (PackageReference::hasScheme($href)) {
+            return PackageReference::isWebUrl($href) ? $href : null;
         }
 
-        $attributes = $element->attributes('http://www.w3.org/XML/1998/namespace');
-        $base = $attributes !== null ? trim((string) $attributes['base']) : '';
+        if (PackageReference::hasScheme($base)) {
+            return PackageReference::isWebUrl($base . $href) ? $base . $href : null;
+        }
 
-        return $base === '' ? '' : rtrim($base, '/') . '/';
+        // Vor dem Zusammensetzen prüfen: Der Bezugsordner davor verdeckte den Host.
+        return str_starts_with(PackageReference::split($href)[0], '//') ? null : PackageReference::normalize($base . $href);
+    }
+
+    /**
+     * Bezugsordner einer Ressource, leer oder mit `/` am Ende.
+     *
+     * `xml:base` verschiebt ihn — am Manifest, am `<resources>`-Block und an der
+     * `<resource>`, nacheinander angewandt. Wer es übergeht, sucht im falschen
+     * Ordner. Die Angabe eines Untermanifests ersetzt die des übergeordneten
+     * (IMS Content Packaging 1.1.4).
+     */
+    private static function base(DOMElement $resource): string {
+        $base = '';
+
+        for ($element = $resource; $element instanceof DOMElement; $element = $element->parentNode) {
+            $own = DescriptorXml::xmlAttribute($element, 'base');
+
+            if ($own === '') {
+                continue;
+            }
+
+            $base = rtrim($own, '/') . '/' . $base;
+
+            if ($element->localName === 'manifest' || PackageReference::hasScheme($own)) {
+                break;
+            }
+        }
+
+        return $base;
     }
 
     /**
      * `adlcp:scormtype` (1.2) bzw. `adlcp:scormType` (2004) — über alle
      * Namensräume und ohne Rücksicht auf Groß-/Kleinschreibung.
      */
-    private static function isSco(SimpleXMLElement $resource): bool {
-        foreach ([...self::namespaces($resource), ''] as $uri) {
-            $attributes = $uri === '' ? $resource->attributes() : $resource->attributes($uri);
-
-            if ($attributes === null) {
-                continue;
-            }
-
-            foreach ($attributes as $name => $value) {
-                if (strcasecmp((string) $name, 'scormtype') === 0) {
-                    return strcasecmp(trim((string) $value), 'sco') === 0;
-                }
+    private static function isSco(DOMElement $resource): bool {
+        foreach ($resource->attributes as $attribute) {
+            if (strcasecmp($attribute->localName ?? $attribute->nodeName, 'scormtype') === 0) {
+                return strcasecmp(trim($attribute->value), 'sco') === 0;
             }
         }
 
         return false;
     }
 
-    /** @return list<string> */
-    private static function namespaces(SimpleXMLElement $element): array {
-        $namespaces = $element->getDocNamespaces(true);
+    /** @return list<DOMElement> */
+    private static function elements(DOMXPath $xpath, string $expression, ?DOMElement $context = null): array {
+        $nodes = $xpath->query($expression, $context);
+        $elements = [];
 
-        return $namespaces === false ? [] : array_values(array_map('strval', $namespaces));
-    }
+        foreach ($nodes !== false ? $nodes : [] as $node) {
+            if ($node instanceof DOMElement) {
+                $elements[] = $node;
+            }
+        }
 
-    /** @return list<SimpleXMLElement> */
-    private static function nodes(SimpleXMLElement $element, string $xpath): array {
-        $result = $element->xpath($xpath);
-
-        return is_array($result) ? array_values($result) : [];
-    }
-
-    private static function attribute(SimpleXMLElement $element, string $name): string {
-        $attributes = $element->attributes();
-
-        return $attributes !== null ? trim((string) $attributes[$name]) : '';
+        return $elements;
     }
 }

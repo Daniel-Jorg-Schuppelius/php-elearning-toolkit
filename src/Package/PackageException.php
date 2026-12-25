@@ -27,6 +27,8 @@ class PackageException extends RuntimeException {
     public const TOO_LARGE = 'too_large';
     public const TARGET_UNWRITABLE = 'target_unwritable';
     public const MANIFEST_MISSING = 'manifest_missing';
+    /** Mehrere gleichrangige Paketbeschreibungen: Welche gilt, wäre geraten. */
+    public const MANIFEST_AMBIGUOUS = 'manifest_ambiguous';
     public const PATH_ESCAPE = 'path_escape';
 
     public function __construct(public readonly string $reason, string $message = '', ?Throwable $previous = null) {

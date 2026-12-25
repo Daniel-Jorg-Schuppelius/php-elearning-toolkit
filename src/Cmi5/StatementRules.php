@@ -21,6 +21,10 @@ use ELearningToolkit\XApi\{Statement, Verbs, Violation};
  * Geprüft wird, was cmi5 zusätzlich verlangt: Kontextvorlage, Reihenfolge in der
  * Sitzung, Pflichtangaben je Verb, Startmodus und masteryScore.
  *
+ * Den Lernenden vergleicht die Prüfung nur, wenn die {@see Session} ihn nennt.
+ * Fehlt er dort, muss der Aufrufer selbst sicherstellen, dass eine Sitzung keine
+ * Statements für jemand anderen sendet (cmi5 9.2).
+ *
  * „cmi5 defined" Statements tragen die cmi5-Kategorie, „cmi5 allowed" nicht —
  * letztere sind nur zwischen `initialized` und `terminated` erlaubt und gehen in
  * keine Erfüllungsregel ein.
@@ -28,6 +32,7 @@ use ELearningToolkit\XApi\{Statement, Verbs, Violation};
 final class StatementRules {
     public const SESSION_ENDED = 'session_ended';
     public const ACTOR_REQUIRES_ACCOUNT = 'actor_requires_account';
+    public const ACTOR_MISMATCH = 'actor_mismatch';
     public const REGISTRATION_MISMATCH = 'registration_mismatch';
     public const SESSION_MISMATCH = 'session_mismatch';
     public const PUBLISHER_MISMATCH = 'publisher_mismatch';
@@ -46,6 +51,7 @@ final class StatementRules {
     public const ALREADY_PASSED = 'already_passed';
     public const MASTERY_SCORE_VIOLATED = 'mastery_score_violated';
     public const MASTERY_SCORE_MISMATCH = 'mastery_score_mismatch';
+    public const MASTERY_SCORE_REQUIRED = 'mastery_score_required';
 
     /** Verben, die nur das LMS verwenden darf. */
     private const LMS_VERBS = [Verbs::LAUNCHED, Verbs::ABANDONED, Verbs::WAIVED, Verbs::SATISFIED];
@@ -59,8 +65,14 @@ final class StatementRules {
 
     private const CATEGORY_PATH = 'context.contextActivities.category';
 
-    /** @return list<Violation> */
-    public static function check(Statement $statement, Session $session): array {
+    /**
+     * @param  bool  $requireMasteryScore  `passed` und `failed` ohne die Kontext-Erweiterung `masteryscore`
+     *                                     ablehnen, wenn die Sitzung einen Wert hat. cmi5 9.6.3.2 verlangt sie von
+     *                                     der AU; für die Bewertung zählt sie nicht, der Punktwert wird so oder so
+     *                                     gegen die Sitzung geprüft.
+     * @return list<Violation>
+     */
+    public static function check(Statement $statement, Session $session, bool $requireMasteryScore = false): array {
         $raw = $statement->raw;
         $context = self::map($raw['context'] ?? null);
         $result = self::map($raw['result'] ?? null);
@@ -75,8 +87,12 @@ final class StatementRules {
         }
 
         $actor = self::map($raw['actor'] ?? null);
-        if (($actor['objectType'] ?? 'Agent') !== 'Agent' || !is_array($actor['account'] ?? null)) {
+        $account = $actor['account'] ?? null;
+        if (($actor['objectType'] ?? 'Agent') !== 'Agent' || !is_array($account)) {
             $out[] = new Violation(self::ACTOR_REQUIRES_ACCOUNT, 'actor');
+        } elseif (($session->actorHomePage !== null && ($account['homePage'] ?? null) !== $session->actorHomePage)
+            || ($session->actorName !== null && ($account['name'] ?? null) !== $session->actorName)) {
+            $out[] = new Violation(self::ACTOR_MISMATCH, 'actor.account');
         }
 
         // Die Kontextvorlage gilt für jedes Statement der Sitzung (cmi5 10.2.1).
@@ -184,7 +200,11 @@ final class StatementRules {
             }
 
             $declared = $extensions[Cmi5::EXTENSION_MASTERY_SCORE] ?? null;
-            if ($declared !== null && (!is_numeric($declared) || abs((float) $declared - $session->masteryScore) > 0.00001)) {
+            if ($declared === null) {
+                if ($requireMasteryScore) {
+                    $out[] = new Violation(self::MASTERY_SCORE_REQUIRED, 'context.extensions');
+                }
+            } elseif (!is_numeric($declared) || abs((float) $declared - $session->masteryScore) > 0.00001) {
                 $out[] = new Violation(self::MASTERY_SCORE_MISMATCH, 'context.extensions');
             }
         }

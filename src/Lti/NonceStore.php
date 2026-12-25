@@ -25,6 +25,7 @@ interface NonceStore {
     /**
      * Nonce verbrauchen.
      *
+     * @param  DateTimeImmutable  $expiresAt  bis dahin muss der Speicher sie kennen; davor könnte das Token erneut gelten
      * @return bool `false`, wenn die Nonce schon verbraucht war
      */
     public function consume(string $nonce, DateTimeImmutable $expiresAt): bool;
